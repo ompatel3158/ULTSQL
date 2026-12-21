@@ -79,6 +79,12 @@ class SubqueryExpr extends Expression {
   SubqueryExpr(this.selectStmt);
 }
 
+class ExistsExpr extends Expression {
+  final SelectStmt selectStmt;
+  final bool negated;
+  ExistsExpr(this.selectStmt, {this.negated = false});
+}
+
 class RollupExpr extends Expression {
   final List<Expression> expressions;
   RollupExpr(this.expressions);
@@ -106,6 +112,7 @@ class ColumnDef {
   final DataType type;
   final bool isPrimaryKey;
   final bool isUnique;
+  final bool isNotNull;
   final String? referencesTable;
   final String? referencesColumn;
   final bool onDeleteCascade;
@@ -118,6 +125,7 @@ class ColumnDef {
     this.type, {
     this.isPrimaryKey = false,
     this.isUnique = false,
+    this.isNotNull = false,
     this.referencesTable,
     this.referencesColumn,
     this.onDeleteCascade = false,
@@ -155,7 +163,8 @@ class Join {
 class OrderBy {
   final Expression expr;
   final bool ascending;
-  OrderBy(this.expr, this.ascending);
+  final List<OrderBy> additional;
+  OrderBy(this.expr, this.ascending, {this.additional = const []});
 }
 
 // Statements
@@ -738,6 +747,35 @@ class EmitStreamStmt extends Stmt {
   EmitStreamStmt({required this.streamName, required this.values});
 }
 
+class CreateViewStmt extends Stmt {
+  final String viewName;
+  final SelectStmt selectStmt;
+  final String selectSql;
+  final bool isMaterialized;
+  final bool orReplace;
+  final bool ifNotExists;
+  CreateViewStmt({
+    required this.viewName,
+    required this.selectStmt,
+    required this.selectSql,
+    this.isMaterialized = false,
+    this.orReplace = false,
+    this.ifNotExists = false,
+  });
+}
+
+class DropViewStmt extends Stmt {
+  final String viewName;
+  final bool isMaterialized;
+  final bool ifExists;
+  DropViewStmt(this.viewName, {this.isMaterialized = false, this.ifExists = false});
+}
+
+class RefreshMaterializedViewStmt extends Stmt {
+  final String viewName;
+  RefreshMaterializedViewStmt(this.viewName);
+}
+
 String exprToSqlString(Expression expr) {
   if (expr._cachedSqlString != null) return expr._cachedSqlString!;
 
@@ -774,6 +812,8 @@ String exprToSqlString(Expression expr) {
     res = '${exprToSqlString(expr.expr)}$op\'${expr.path}\'';
   } else if (expr is SubqueryExpr) {
     res = '(SELECT ...)';
+  } else if (expr is ExistsExpr) {
+    res = '${expr.negated ? 'NOT ' : ''}EXISTS (SELECT ...)';
   } else if (expr is RollupExpr) {
     res = 'ROLLUP(${expr.expressions.map(exprToSqlString).join(', ')})';
   } else if (expr is CubeExpr) {

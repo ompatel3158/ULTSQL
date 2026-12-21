@@ -380,6 +380,7 @@ class Parser {
         'explain',
         'analyze',
         'use',
+        'refresh',
       }.contains(id)) {
         // Fall through to standard SQL statement
       } else {
@@ -617,7 +618,65 @@ class Parser {
         ).lexeme;
         if (_check(TokenType.semicolon)) _advance();
         return DropIndexStmt(indexName);
+      } else if ((_check(TokenType.identifier) &&
+              _peek().lexeme.toLowerCase() == 'materialized') ||
+          (_check(TokenType.identifier) &&
+              _peek().lexeme.toLowerCase() == 'view')) {
+        bool isMaterialized = false;
+        if (_peek().lexeme.toLowerCase() == 'materialized') {
+          isMaterialized = true;
+          _advance();
+        }
+        if (!_check(TokenType.identifier) ||
+            _peek().lexeme.toLowerCase() != 'view') {
+          throw Exception("Expected 'VIEW' after 'DROP MATERIALIZED'.");
+        }
+        _advance();
+        bool ifExists = false;
+        if (_match([TokenType.ifKeyword])) {
+          if (_match([TokenType.existsKeyword])) {
+            ifExists = true;
+          }
+        } else if (_check(TokenType.identifier) &&
+            _peek().lexeme.toLowerCase() == 'if') {
+          _advance();
+          if (_check(TokenType.identifier) &&
+              _peek().lexeme.toLowerCase() == 'exists') {
+            _advance();
+            ifExists = true;
+          }
+        }
+        final viewName = _consume(
+          TokenType.identifier,
+          "Expected view name after 'DROP VIEW'.",
+        ).lexeme;
+        if (_check(TokenType.semicolon)) _advance();
+        return DropViewStmt(
+          viewName,
+          isMaterialized: isMaterialized,
+          ifExists: ifExists,
+        );
       }
+    }
+    if (_check(TokenType.identifier) &&
+        _peek().lexeme.toLowerCase() == 'refresh') {
+      _advance();
+      if (!_check(TokenType.identifier) ||
+          _peek().lexeme.toLowerCase() != 'materialized') {
+        throw Exception("Expected 'MATERIALIZED' after 'REFRESH'.");
+      }
+      _advance();
+      if (!_check(TokenType.identifier) ||
+          _peek().lexeme.toLowerCase() != 'view') {
+        throw Exception("Expected 'VIEW' after 'REFRESH MATERIALIZED'.");
+      }
+      _advance();
+      final viewName = _consume(
+        TokenType.identifier,
+        "Expected view name after 'REFRESH MATERIALIZED VIEW'.",
+      ).lexeme;
+      if (_check(TokenType.semicolon)) _advance();
+      return RefreshMaterializedViewStmt(viewName);
     }
     if (_match([TokenType.describeKeyword])) {
       final tableNameToken = _consume(
@@ -1373,6 +1432,7 @@ class Parser {
                   c.type,
                   isPrimaryKey: true,
                   isUnique: c.isUnique,
+                  isNotNull: c.isNotNull,
                   referencesTable: c.referencesTable,
                   referencesColumn: c.referencesColumn,
                   onDeleteCascade: c.onDeleteCascade,
@@ -1429,6 +1489,7 @@ class Parser {
                   c.type,
                   isPrimaryKey: c.isPrimaryKey,
                   isUnique: c.isUnique,
+                  isNotNull: c.isNotNull,
                   referencesTable: targetTable,
                   referencesColumn: refCol,
                   onDeleteCascade: onCascade,
@@ -1459,6 +1520,7 @@ class Parser {
                   c.type,
                   isPrimaryKey: c.isPrimaryKey,
                   isUnique: true,
+                  isNotNull: c.isNotNull,
                   referencesTable: c.referencesTable,
                   referencesColumn: c.referencesColumn,
                   onDeleteCascade: c.onDeleteCascade,
@@ -1482,6 +1544,7 @@ class Parser {
                 c.type,
                 isPrimaryKey: c.isPrimaryKey,
                 isUnique: c.isUnique,
+                isNotNull: c.isNotNull,
                 referencesTable: c.referencesTable,
                 referencesColumn: c.referencesColumn,
                 onDeleteCascade: c.onDeleteCascade,
@@ -1630,9 +1693,87 @@ class Parser {
       _consume(TokenType.rParen, "Expected ')' after policy condition.");
       if (_check(TokenType.semicolon)) _advance();
       return CreatePolicyStmt(name, tableName, condition);
+    } else if ((_check(TokenType.identifier) &&
+            (_peek().lexeme.toLowerCase() == 'view' ||
+                _peek().lexeme.toLowerCase() == 'materialized')) ||
+        _check(TokenType.orKeyword)) {
+      bool orReplace = false;
+      if (_match([TokenType.orKeyword])) {
+        if (!_check(TokenType.replaceKeyword) &&
+            !(_check(TokenType.identifier) &&
+                _peek().lexeme.toLowerCase() == 'replace')) {
+          throw Exception("Expected 'REPLACE' after 'CREATE OR'.");
+        }
+        _advance();
+        orReplace = true;
+      }
+      bool isMaterialized = false;
+      if (_check(TokenType.identifier) &&
+          _peek().lexeme.toLowerCase() == 'materialized') {
+        isMaterialized = true;
+        _advance();
+      }
+      if (!_check(TokenType.identifier) ||
+          _peek().lexeme.toLowerCase() != 'view') {
+        throw Exception(
+          isMaterialized
+              ? "Expected 'VIEW' after 'CREATE MATERIALIZED'."
+              : "Expected 'VIEW' after 'CREATE OR REPLACE'.",
+        );
+      }
+      _advance(); // consume 'VIEW'
+      bool ifNotExists = false;
+      if (_match([TokenType.ifKeyword])) {
+        if (_match([TokenType.notKeyword])) {
+          _match([TokenType.existsKeyword]);
+          ifNotExists = true;
+        }
+      } else if (_check(TokenType.identifier) &&
+          _peek().lexeme.toLowerCase() == 'if') {
+        _advance();
+        if (_check(TokenType.identifier) &&
+            _peek().lexeme.toLowerCase() == 'not') {
+          _advance();
+          if (_check(TokenType.identifier) &&
+              _peek().lexeme.toLowerCase() == 'exists') {
+            _advance();
+            ifNotExists = true;
+          }
+        }
+      }
+      final viewName = _consume(
+        TokenType.identifier,
+        "Expected view name.",
+      ).lexeme;
+      _consume(TokenType.as, "Expected 'AS' after view name.");
+      final selectStartIdx = _current;
+      final stmt = _parsePlSqlStatement();
+      if (stmt is! SelectStmt) {
+        throw Exception("Expected SELECT statement after 'AS' in CREATE VIEW.");
+      }
+      final sqlParts = <String>[];
+      for (int i = selectStartIdx; i < _current; i++) {
+        final t = tokens[i];
+        if (t.type == TokenType.semicolon || t.type == TokenType.eof) break;
+        if (t.type == TokenType.stringLiteral) {
+          sqlParts.add("'${t.lexeme.replaceAll("'", "''")}'");
+        } else {
+          sqlParts.add(t.lexeme);
+        }
+      }
+      final selectSql = sqlParts.join(' ');
+      if (_check(TokenType.semicolon)) _advance();
+      return CreateViewStmt(
+        viewName: viewName,
+        selectStmt: stmt,
+        selectSql: selectSql,
+        isMaterialized: isMaterialized,
+        orReplace: orReplace,
+        ifNotExists: ifNotExists,
+      );
     }
     throw Exception(
-      "Expected 'TABLE', 'RELATIONSHIP', 'INDEX', or 'POLICY' after 'CREATE'.",
+      "Expected 'TABLE', 'VIEW', 'RELATIONSHIP', 'INDEX', or 'POLICY' after 'CREATE'.",
     );
   }
 
@@ -1660,6 +1801,7 @@ class Parser {
 
     bool isPrimaryKey = false;
     bool isUnique = false;
+    bool isNotNull = false;
     String? referencesTable;
     String? referencesColumn;
     bool onDeleteCascade = false;
@@ -1676,6 +1818,7 @@ class Parser {
             (_check(TokenType.identifier) &&
                 _peek().lexeme.toLowerCase() == 'null')) {
           if (_check(TokenType.identifier)) _advance();
+          isNotNull = true;
         }
       } else if (_match([TokenType.nullKeyword])) {
         // Optional NULL constraint
@@ -1739,6 +1882,7 @@ class Parser {
       colType,
       isPrimaryKey: isPrimaryKey,
       isUnique: isUnique,
+      isNotNull: isNotNull,
       referencesTable: referencesTable,
       referencesColumn: referencesColumn,
       onDeleteCascade: onDeleteCascade,
@@ -1993,6 +2137,8 @@ class Parser {
         _peek().lexeme.toLowerCase() != 'right' &&
         _peek().lexeme.toLowerCase() != 'full' &&
         _peek().lexeme.toLowerCase() != 'outer' &&
+        _peek().lexeme.toLowerCase() != 'inner' &&
+        _peek().lexeme.toLowerCase() != 'cross' &&
         ![
           TokenType.join,
           TokenType.where,
@@ -2067,9 +2213,10 @@ class Parser {
         }
         _consume(TokenType.join, "Expected 'JOIN' after 'RIGHT [OUTER]'.");
         hasJoin = true;
-      } else if (_check(TokenType.identifier) &&
-          _peek().lexeme.toLowerCase() == 'full') {
-        _advance();
+      } else if (_match([TokenType.fullKeyword]) ||
+          (_check(TokenType.identifier) &&
+              _peek().lexeme.toLowerCase() == 'full')) {
+        if (_previous().type != TokenType.fullKeyword) _advance();
         isFullJoin = true;
         if (_check(TokenType.identifier) &&
             _peek().lexeme.toLowerCase() == 'outer') {
@@ -2235,11 +2382,18 @@ class Parser {
       } else if (_match([TokenType.desc])) {
         ascending = false;
       }
-      orderBy = OrderBy(expr, ascending);
+      final additional = <OrderBy>[];
       while (_match([TokenType.comma])) {
-        _parseExpression();
-        if (_match([TokenType.asc])) {} else if (_match([TokenType.desc])) {}
+        final nextExpr = _parseExpression();
+        bool nextAsc = true;
+        if (_match([TokenType.asc])) {
+          nextAsc = true;
+        } else if (_match([TokenType.desc])) {
+          nextAsc = false;
+        }
+        additional.add(OrderBy(nextExpr, nextAsc));
       }
+      orderBy = OrderBy(expr, ascending, additional: additional);
     }
 
     int? limit;
@@ -2312,13 +2466,30 @@ class Parser {
   }
 
   Expression _parseAnd() {
-    var expr = _parseComparison();
+    var expr = _parseNot();
     while (_match([TokenType.andKeyword])) {
       final operatorToken = _previous();
-      final right = _parseComparison();
+      final right = _parseNot();
       expr = BinaryExpr(operatorToken.lexeme, expr, right);
     }
     return expr;
+  }
+
+  Expression _parseNot() {
+    if (_match([TokenType.notKeyword])) {
+      if (_match([TokenType.existsKeyword])) {
+        _consume(TokenType.lParen, "Expected '(' after NOT EXISTS.");
+        final stmt = _parsePlSqlStatement();
+        _consume(TokenType.rParen, "Expected ')' after NOT EXISTS subquery.");
+        if (stmt is SelectStmt) {
+          return ExistsExpr(stmt, negated: true);
+        }
+        throw Exception("Expected SelectStmt inside NOT EXISTS subquery.");
+      }
+      final inner = _parseNot();
+      return FunctionCallExpr('not', [inner]);
+    }
+    return _parseComparison();
   }
 
   Expression _parseComparison() {
@@ -2470,6 +2641,29 @@ class Parser {
       }
       _consume(TokenType.rBracket, "Expected ']' to close vector literal.");
       expr = VectorLiteralExpr(elements);
+    } else if (_match([TokenType.existsKeyword])) {
+      _consume(TokenType.lParen, "Expected '(' after EXISTS.");
+      final stmt = _parsePlSqlStatement();
+      _consume(TokenType.rParen, "Expected ')' after EXISTS subquery.");
+      if (stmt is SelectStmt) {
+        expr = ExistsExpr(stmt);
+      } else {
+        throw Exception("Expected SelectStmt inside EXISTS subquery.");
+      }
+    } else if (_match([TokenType.notKeyword])) {
+      if (_match([TokenType.existsKeyword])) {
+        _consume(TokenType.lParen, "Expected '(' after NOT EXISTS.");
+        final stmt = _parsePlSqlStatement();
+        _consume(TokenType.rParen, "Expected ')' after NOT EXISTS subquery.");
+        if (stmt is SelectStmt) {
+          expr = ExistsExpr(stmt, negated: true);
+        } else {
+          throw Exception("Expected SelectStmt inside NOT EXISTS subquery.");
+        }
+      } else {
+        final inner = _parsePrimary();
+        expr = FunctionCallExpr('not', [inner]);
+      }
     } else if (_match([TokenType.castKeyword])) {
       _consume(TokenType.lParen, "Expected '(' after CAST.");
       final innerExpr = _parseExpression();

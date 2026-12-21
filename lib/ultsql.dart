@@ -11,7 +11,8 @@ export 'src/engine/executor/interpreter.dart'
         QueryResult,
         PreparedStatement,
         Database,
-        DatabaseLockException;
+        DatabaseLockException,
+        DatabaseReadOnlyException;
 export 'src/engine/executor/value.dart'
     show
         DbValue,

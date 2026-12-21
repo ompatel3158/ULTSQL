@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import '../cache/crypto_security.dart';
 
 class MaterializedViewDef {
   final String viewName;
@@ -28,9 +30,15 @@ class MaterializedViewDef {
 
 class MaterializedViewManager {
   final String dbDirectory;
+  final Uint8List? encryptionKey;
+  final Uint8List? authKey;
   final Map<String, MaterializedViewDef> _views = {};
 
-  MaterializedViewManager(this.dbDirectory);
+  MaterializedViewManager(
+    this.dbDirectory, {
+    this.encryptionKey,
+    this.authKey,
+  });
 
   String get _registryPath => '$dbDirectory/mv_registry.json';
 
@@ -38,9 +46,25 @@ class MaterializedViewManager {
     if (dbDirectory == ':memory:' || identical(0, 0.0)) return;
     final file = File(_registryPath);
     if (file.existsSync()) {
+      final rawBytes = file.readAsBytesSync();
+      Map<String, dynamic> jsonMap;
+      if (encryptionKey != null && authKey != null) {
+        final plain = CryptoSecurity.decryptEnvelopeBytes(
+          rawBytes,
+          encryptionKey!,
+          authKey!,
+          'aux:mv_registry',
+          filePath: _registryPath,
+        );
+        jsonMap = json.decode(utf8.decode(plain)) as Map<String, dynamic>;
+      } else {
+        try {
+          jsonMap = json.decode(utf8.decode(rawBytes)) as Map<String, dynamic>;
+        } catch (_) {
+          return;
+        }
+      }
       try {
-        final content = file.readAsStringSync();
-        final Map<String, dynamic> jsonMap = json.decode(content);
         _views.clear();
         jsonMap.forEach((key, val) {
           _views[key.toLowerCase()] = MaterializedViewDef.fromJson(val);
@@ -56,7 +80,19 @@ class MaterializedViewManager {
       file.parent.createSync(recursive: true);
     }
     final jsonMap = _views.map((k, v) => MapEntry(k, v.toJson()));
-    file.writeAsStringSync(json.encode(jsonMap));
+    final jsonBytes = Uint8List.fromList(utf8.encode(json.encode(jsonMap)));
+    if (encryptionKey != null && authKey != null) {
+      file.writeAsBytesSync(
+        CryptoSecurity.encryptEnvelopeBytes(
+          jsonBytes,
+          encryptionKey!,
+          authKey!,
+          'aux:mv_registry',
+        ),
+      );
+    } else {
+      file.writeAsBytesSync(jsonBytes);
+    }
   }
 
   void registerView(String viewName, String sourceTable, String selectQuery) {

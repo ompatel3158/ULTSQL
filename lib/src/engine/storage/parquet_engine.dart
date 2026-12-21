@@ -115,8 +115,25 @@ class ParquetEngine {
         throw FormatException('Malformed Parquet column: expected a list, got ${col.runtimeType}');
       }
     }
-    final numRows = (decodedJson['metadata']['num_rows'] as int);
-    final metaCols = (decodedJson['metadata']['columns'] as List?)?.map((e) => e.toString()).toList() ?? [];
+    final meta = decodedJson['metadata'];
+    if (meta is! Map<String, dynamic>) {
+      throw const FormatException('Malformed Parquet metadata: expected a JSON map');
+    }
+    final rawNumRows = meta['num_rows'];
+    if (rawNumRows is! int || rawNumRows < 0) {
+      throw FormatException('Malformed Parquet num_rows: $rawNumRows');
+    }
+    final maxColLen = columnDataList.fold<int>(
+      0,
+      (m, col) => col.length > m ? col.length : m,
+    );
+    if (rawNumRows > maxColLen) {
+      throw FormatException(
+        'Parquet num_rows ($rawNumRows) exceeds column payload length ($maxColLen).',
+      );
+    }
+    final numRows = rawNumRows;
+    final metaCols = (meta['columns'] as List?)?.map((e) => e.toString()).toList() ?? [];
     final activeCols = schema.columnNames.isNotEmpty ? schema.columnNames : metaCols;
 
     final rows = <List<DbValue>>[];

@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'dart:convert';
 import '../parser/ast.dart';
+import '../parser/lexer.dart';
+import '../parser/parser.dart';
 import '../storage/catalog.dart';
 import '../storage/table_file.dart';
 import '../storage/btree_index.dart';
@@ -18,6 +20,7 @@ class QueryPlanner {
   final PageCache cache;
   final String dbDirectory;
   final CreateMacroStmt? Function(String)? getMacro;
+  Set<String> activeEnvNames = const {};
 
   final Map<String, BTreeIndex> _indexCache = {};
   final Map<String, RowTableFile> _rowTableCache = {};
@@ -236,6 +239,98 @@ class QueryPlanner {
     return isSimple ? idxSchema.columnName.split(',').length : 1;
   }
 
+  void _validateSelectColumns(SelectStmt stmt, TableSchema schema) {
+    final validCols = schema.columnNamesLower.toSet();
+    final tableLower = schema.name.toLowerCase();
+    final aliasLower = stmt.tableAlias?.toLowerCase();
+    final projAliases = <String>{};
+    for (final p in stmt.projections) {
+      if (p.alias != null) {
+        projAliases.add(p.alias!.toLowerCase());
+      }
+    }
+    final envLower = activeEnvNames.map((e) => e.toLowerCase()).toSet();
+
+    void checkExpr(Expression expr, {bool allowAliases = false}) {
+      if (expr is VariableExpr) {
+        if (expr.path.isEmpty) return;
+        final first = expr.path.first.toLowerCase();
+        if (first == '*' || first == 'true' || first == 'false' || first == 'null') return;
+        if (first == 'new' || first == 'old') return;
+        if (expr.path.length == 1) {
+          if (validCols.contains(first)) return;
+          if (allowAliases && projAliases.contains(first)) return;
+          if (envLower.contains(first)) return;
+          if (SubqueryContext.lookup(expr.fullName) != null) return;
+          throw Exception(
+            "Column '${expr.fullName}' does not exist in table '${schema.name}'.",
+          );
+        } else {
+          // Dotted path: table.col[.json] or alias.col[.json] or col.json_path
+          if (first == tableLower || (aliasLower != null && first == aliasLower)) {
+            final second = expr.path[1].toLowerCase();
+            if (validCols.contains(second) || second == '*') return;
+            throw Exception(
+              "Column '${expr.fullName}' does not exist in table '${schema.name}'.",
+            );
+          }
+          if (validCols.contains(first)) return; // JSON dotted path
+          if (envLower.contains(first)) return; // record/cursor field
+          if (SubqueryContext.lookup(expr.fullName) != null) return;
+          throw Exception(
+            "Column '${expr.fullName}' does not exist in table '${schema.name}'.",
+          );
+        }
+      } else if (expr is BinaryExpr) {
+        checkExpr(expr.left, allowAliases: allowAliases);
+        checkExpr(expr.right, allowAliases: allowAliases);
+      } else if (expr is FunctionCallExpr) {
+        for (final arg in expr.arguments) {
+          checkExpr(arg, allowAliases: allowAliases);
+        }
+      } else if (expr is WindowFunctionExpr) {
+        for (final arg in expr.arguments) {
+          checkExpr(arg, allowAliases: allowAliases);
+        }
+        for (final p in expr.partitionBy) {
+          checkExpr(p, allowAliases: allowAliases);
+        }
+        if (expr.orderBy != null) {
+          checkExpr(expr.orderBy!.expr, allowAliases: allowAliases);
+        }
+      } else if (expr is JsonExtractExpr) {
+        checkExpr(expr.expr, allowAliases: allowAliases);
+      } else if (expr is CastExpr) {
+        checkExpr(expr.expr, allowAliases: allowAliases);
+      } else if (expr is CaseExpr) {
+        for (final w in expr.whenBranches) {
+          checkExpr(w.condition, allowAliases: allowAliases);
+          checkExpr(w.thenExpr, allowAliases: allowAliases);
+        }
+        if (expr.elseBranch != null) {
+          checkExpr(expr.elseBranch!, allowAliases: allowAliases);
+        }
+      }
+      // Intentionally skip SubqueryExpr / ExistsExpr (validated under their own schema/context)
+    }
+
+    for (final p in stmt.projections) {
+      checkExpr(p.expr);
+    }
+    if (stmt.whereCondition != null) {
+      checkExpr(stmt.whereCondition!);
+    }
+    if (stmt.groupBy != null) {
+      checkExpr(stmt.groupBy!, allowAliases: true);
+    }
+    if (stmt.havingCondition != null) {
+      checkExpr(stmt.havingCondition!, allowAliases: true);
+    }
+    if (stmt.orderBy != null) {
+      checkExpr(stmt.orderBy!.expr, allowAliases: true);
+    }
+  }
+
   PlanNode buildPlan(Stmt stmt) {
     if (stmt is UnionStmt) return planUnion(stmt);
     if (stmt is IntersectStmt) return planIntersect(stmt);
@@ -424,7 +519,52 @@ class QueryPlanner {
       }
     } else {
       final tableName = stmt.tableName.toLowerCase();
-      final loadedSchema = catalog.getTableSchema(tableName);
+      TableSchema? loadedSchema = catalog.getTableSchema(tableName);
+      if (loadedSchema == null && catalog.hasMaterializedView(tableName)) {
+        loadedSchema = catalog.getTableSchema('_mv_$tableName');
+        if (loadedSchema != null) {
+          stmt = SelectStmt(
+            projections: stmt.projections,
+            tableName: '_mv_$tableName',
+            fromFunction: stmt.fromFunction,
+            tableAlias: stmt.tableAlias ?? tableName,
+            joins: stmt.joins,
+            whereCondition: stmt.whereCondition,
+            groupBy: stmt.groupBy,
+            havingCondition: stmt.havingCondition,
+            orderBy: stmt.orderBy,
+            limit: stmt.limit,
+            offset: stmt.offset,
+            withRelationship: stmt.withRelationship,
+            isDistinct: stmt.isDistinct,
+            asOfClause: stmt.asOfClause,
+          );
+        }
+      }
+      if (loadedSchema == null && catalog.hasView(tableName)) {
+        final viewSql = catalog.getViewSql(tableName)!;
+        final vTokens = Lexer(viewSql).tokenize();
+        final vStmt = Parser(vTokens).parseScript().first;
+        if (vStmt is SelectStmt) {
+          final rewritten = SelectStmt(
+            projections: stmt.projections,
+            tableName: tableName,
+            fromSubquery: vStmt,
+            tableAlias: stmt.tableAlias ?? tableName,
+            joins: stmt.joins,
+            whereCondition: stmt.whereCondition,
+            groupBy: stmt.groupBy,
+            havingCondition: stmt.havingCondition,
+            orderBy: stmt.orderBy,
+            limit: stmt.limit,
+            offset: stmt.offset,
+            withRelationship: stmt.withRelationship,
+            isDistinct: stmt.isDistinct,
+            asOfClause: stmt.asOfClause,
+          );
+          return planSelect(rewritten);
+        }
+      }
       if (loadedSchema == null) {
         if (tableName.isEmpty) {
           final colNames = <String>[];
@@ -463,6 +603,15 @@ class QueryPlanner {
       }
 
       projections = stmt.projections;
+      if (stmt.fromSubquery == null &&
+          stmt.fromFunction == null &&
+          stmt.joins.isEmpty &&
+          stmt.withRelationship == null &&
+          stmt.tableName.isNotEmpty &&
+          schema.name != 'dual' &&
+          !SubqueryContext.hasActiveContext) {
+        _validateSelectColumns(stmt, schema);
+      }
       if (projections.length == 1 &&
           projections[0].expr is VariableExpr &&
           (projections[0].expr as VariableExpr).path.first == '*') {
@@ -586,6 +735,8 @@ class QueryPlanner {
                       indexPath: indexFile,
                       autoSave: false,
                       metric: metric,
+                      encryptionKey: cache.encryptionKey,
+                      authKey: cache.authKey,
                     );
                     plan = IvfFlatScanNode(
                       tableFile: rowTableFile,
@@ -600,6 +751,8 @@ class QueryPlanner {
                       indexPath: indexFile,
                       autoSave: false,
                       metric: metric,
+                      encryptionKey: cache.encryptionKey,
+                      authKey: cache.authKey,
                     );
                     plan = HnswScanNode(
                       tableFile: rowTableFile,
@@ -1235,6 +1388,29 @@ class QueryPlanner {
 
     // 2.5 Handle GROUP BY and Window Functions
     final windowExprs = _findWindowExpressions(projections);
+    bool sortedBeforeProject = false;
+    bool shouldSortBeforeProject() {
+      if (stmt.orderBy == null ||
+          stmt.isDistinct ||
+          stmt.groupBy != null ||
+          windowExprs.isNotEmpty ||
+          _hasAggregate(projections) ||
+          isParallelScan) {
+        return false;
+      }
+      final aliases = <String>{
+        for (final p in projections)
+          if (p.alias != null) p.alias!.toLowerCase(),
+      };
+      if (aliases.isEmpty) return true;
+      final orderVars = <String>{};
+      _collectVariables(stmt.orderBy!.expr, orderVars);
+      for (final extra in stmt.orderBy!.additional) {
+        _collectVariables(extra.expr, orderVars);
+      }
+      return !orderVars.any((v) => aliases.contains(v.toLowerCase()));
+    }
+
     if (windowExprs.isNotEmpty) {
       if (stmt.groupBy != null && !isParallelScan) {
         currentPlan = GroupByNode(
@@ -1277,6 +1453,15 @@ class QueryPlanner {
           havingCondition: stmt.havingCondition,
         );
       } else if (!isParallelScan) {
+        if (shouldSortBeforeProject()) {
+          currentPlan = SortNode(
+            currentPlan,
+            stmt.orderBy!.expr,
+            stmt.orderBy!.ascending,
+            additional: stmt.orderBy!.additional,
+          );
+          sortedBeforeProject = true;
+        }
         // 4. Handle Projection (if not grouped)
         currentPlan = ProjectNode(currentPlan, projections);
       }
@@ -1292,11 +1477,12 @@ class QueryPlanner {
     }
 
     // 3. Handle ORDER BY Clause
-    if (stmt.orderBy != null) {
+    if (stmt.orderBy != null && !sortedBeforeProject) {
       currentPlan = SortNode(
         currentPlan,
         stmt.orderBy!.expr,
         stmt.orderBy!.ascending,
+        additional: stmt.orderBy!.additional,
       );
     }
 
@@ -1340,6 +1526,9 @@ class QueryPlanner {
     // Order By
     if (stmt.orderBy != null) {
       _collectVariables(stmt.orderBy!.expr, referencedNames);
+      for (final extra in stmt.orderBy!.additional) {
+        _collectVariables(extra.expr, referencedNames);
+      }
     }
 
     // Relationship key
@@ -1400,6 +1589,9 @@ class QueryPlanner {
     }
     if (stmt.orderBy != null) {
       _collectVariables(stmt.orderBy!.expr, referencedNames);
+      for (final extra in stmt.orderBy!.additional) {
+        _collectVariables(extra.expr, referencedNames);
+      }
     }
     if (stmt.havingCondition != null) {
       _collectVariables(stmt.havingCondition!, referencedNames);
@@ -1689,7 +1881,13 @@ class QueryPlanner {
         ? rewriteExpr(stmt.havingCondition!)
         : null;
     final newOrderBy = stmt.orderBy != null
-        ? OrderBy(rewriteExpr(stmt.orderBy!.expr), stmt.orderBy!.ascending)
+        ? OrderBy(
+            rewriteExpr(stmt.orderBy!.expr),
+            stmt.orderBy!.ascending,
+            additional: stmt.orderBy!.additional
+                .map((o) => OrderBy(rewriteExpr(o.expr), o.ascending))
+                .toList(),
+          )
         : null;
 
     return SelectStmt(
@@ -1966,6 +2164,7 @@ class QueryPlanner {
         currentPlan,
         mainSelect.orderBy!.expr,
         mainSelect.orderBy!.ascending,
+        additional: mainSelect.orderBy!.additional,
       );
     }
     if (mainSelect.limit != null || mainSelect.offset != null) {

@@ -84,7 +84,7 @@ String likePatternToRegexSource(String pattern) {
   return sb.toString();
 }
 
-bool matchLike(String str, String pattern) {
+bool matchLike(String str, String pattern, {bool caseSensitive = false}) {
   if (!pattern.contains('_') && !pattern.contains('\\')) {
     final firstPct = pattern.startsWith('%');
     final lastPct = pattern.endsWith('%');
@@ -92,10 +92,12 @@ bool matchLike(String str, String pattern) {
         .substring(firstPct ? 1 : 0, pattern.length - (lastPct ? 1 : 0))
         .contains('%');
     if (!middlePct) {
-      final subject = _toLowerCaseFast(str);
-      final query = pattern
-          .substring(firstPct ? 1 : 0, pattern.length - (lastPct ? 1 : 0))
-          .toLowerCase();
+      final subject = caseSensitive ? str : _toLowerCaseFast(str);
+      final rawQuery = pattern.substring(
+        firstPct ? 1 : 0,
+        pattern.length - (lastPct ? 1 : 0),
+      );
+      final query = caseSensitive ? rawQuery : rawQuery.toLowerCase();
       if (firstPct && lastPct) {
         return subject.contains(query);
       } else if (firstPct) {
@@ -108,7 +110,7 @@ bool matchLike(String str, String pattern) {
     }
   }
   final escaped = likePatternToRegexSource(pattern);
-  final regex = RegExp('^$escaped\$', caseSensitive: false);
+  final regex = RegExp('^$escaped\$', caseSensitive: caseSensitive);
   return regex.hasMatch(str);
 }
 
@@ -159,6 +161,21 @@ class JitCompiler {
   }
 
   static JitClosure _compileDefault(Expression expr) {
+    if (expr is ExistsExpr) {
+      return (row) {
+        final active = JitCompiler.activeInterpreter;
+        if (active == null) return expr.negated ? DbInt.one : DbInt.zero;
+        SubqueryContext.push(row);
+        try {
+          final res = active.executeNodeSync(expr.selectStmt);
+          final hasRows = res != null && res.rows is List && (res.rows as List).isNotEmpty;
+          return (hasRows != expr.negated) ? DbInt.one : DbInt.zero;
+        } finally {
+          SubqueryContext.pop();
+        }
+      };
+    }
+
     if (expr is SubqueryExpr) {
       return (row) {
         final active = JitCompiler.activeInterpreter;
@@ -395,12 +412,12 @@ class JitCompiler {
         case 'is':
           return (row) {
             final l = leftFn(row);
-            return l is DbNull ? DbInt.one : DbInt.zero;
+            return DbBool(l is DbNull);
           };
         case 'is not':
           return (row) {
             final l = leftFn(row);
-            return l is! DbNull ? DbInt.one : DbInt.zero;
+            return DbBool(l is! DbNull);
           };
         case '+':
           return (row) => leftFn(row) + rightFn(row);
@@ -551,6 +568,7 @@ class JitCompiler {
           };
         case 'like':
         case 'ilike':
+          final isCaseSensitive = op.toLowerCase() == 'like';
           final right = expr.right;
           final rightIsConstant =
               right is LiteralExpr || right is PlaceholderExpr;
@@ -593,20 +611,19 @@ class JitCompiler {
                     if (!middlePct) {
                       if (firstPct && lastPct && pat.length >= 2) {
                         isSimpleContains = true;
-                        simpleQuery = pat
-                            .substring(1, pat.length - 1)
-                            .toLowerCase();
+                        final rawQ = pat.substring(1, pat.length - 1);
+                        simpleQuery = isCaseSensitive ? rawQ : rawQ.toLowerCase();
                       } else if (firstPct && !lastPct && pat.length >= 1) {
                         isSimpleEndsWith = true;
-                        simpleQuery = pat.substring(1).toLowerCase();
+                        final rawQ = pat.substring(1);
+                        simpleQuery = isCaseSensitive ? rawQ : rawQ.toLowerCase();
                       } else if (!firstPct && lastPct && pat.length >= 1) {
                         isSimpleStartsWith = true;
-                        simpleQuery = pat
-                            .substring(0, pat.length - 1)
-                            .toLowerCase();
+                        final rawQ = pat.substring(0, pat.length - 1);
+                        simpleQuery = isCaseSensitive ? rawQ : rawQ.toLowerCase();
                       } else if (!firstPct && !lastPct) {
                         isSimpleEquals = true;
-                        simpleQuery = pat.toLowerCase();
+                        simpleQuery = isCaseSensitive ? pat : pat.toLowerCase();
                       } else {
                         cachedRegex = null;
                       }
@@ -623,7 +640,7 @@ class JitCompiler {
                       !isSimpleEndsWith &&
                       !isSimpleEquals) {
                     final escaped = likePatternToRegexSource(pat);
-                    cachedRegex = RegExp('^$escaped\$', caseSensitive: false);
+                    cachedRegex = RegExp('^$escaped\$', caseSensitive: isCaseSensitive);
                   }
                 }
               } else {
@@ -646,20 +663,19 @@ class JitCompiler {
                     if (!middlePct) {
                       if (firstPct && lastPct && pat.length >= 2) {
                         isSimpleContains = true;
-                        simpleQuery = pat
-                            .substring(1, pat.length - 1)
-                            .toLowerCase();
+                        final rawQ = pat.substring(1, pat.length - 1);
+                        simpleQuery = isCaseSensitive ? rawQ : rawQ.toLowerCase();
                       } else if (firstPct && !lastPct && pat.length >= 1) {
                         isSimpleEndsWith = true;
-                        simpleQuery = pat.substring(1).toLowerCase();
+                        final rawQ = pat.substring(1);
+                        simpleQuery = isCaseSensitive ? rawQ : rawQ.toLowerCase();
                       } else if (!firstPct && lastPct && pat.length >= 1) {
                         isSimpleStartsWith = true;
-                        simpleQuery = pat
-                            .substring(0, pat.length - 1)
-                            .toLowerCase();
+                        final rawQ = pat.substring(0, pat.length - 1);
+                        simpleQuery = isCaseSensitive ? rawQ : rawQ.toLowerCase();
                       } else if (!firstPct && !lastPct) {
                         isSimpleEquals = true;
-                        simpleQuery = pat.toLowerCase();
+                        simpleQuery = isCaseSensitive ? pat : pat.toLowerCase();
                       } else {
                         cachedRegex = null;
                       }
@@ -676,14 +692,15 @@ class JitCompiler {
                       !isSimpleEndsWith &&
                       !isSimpleEquals) {
                     final escaped = likePatternToRegexSource(pat);
-                    cachedRegex = RegExp('^$escaped\$', caseSensitive: false);
+                    cachedRegex = RegExp('^$escaped\$', caseSensitive: isCaseSensitive);
                   }
                 }
               }
 
               final leftVal = leftFn(row);
               if (leftVal is DbNull) return DbInt.zero;
-              final subject = _toLowerCaseFast(leftVal.toString());
+              final rawLeft = leftVal.toString();
+              final subject = isCaseSensitive ? rawLeft : _toLowerCaseFast(rawLeft);
 
               if (isSimpleContains) {
                 return subject.contains(simpleQuery) ? DbInt.one : DbInt.zero;
@@ -702,7 +719,11 @@ class JitCompiler {
             };
           }
           return (row) =>
-              matchLike(leftFn(row).toString(), rightFn(row).toString())
+              matchLike(
+                leftFn(row).toString(),
+                rightFn(row).toString(),
+                caseSensitive: isCaseSensitive,
+              )
               ? DbInt.one
               : DbInt.zero;
         case 'in':
@@ -728,9 +749,11 @@ class JitCompiler {
             final rightVal = rightFn(row);
             final leftTrue =
                 (leftVal is DbInt && leftVal.value == 1) ||
+                (leftVal is DbBool && leftVal.value) ||
                 (leftVal is DbDouble && leftVal.value > 0.0);
             final rightTrue =
                 (rightVal is DbInt && rightVal.value == 1) ||
+                (rightVal is DbBool && rightVal.value) ||
                 (rightVal is DbDouble && rightVal.value > 0.0);
             return leftTrue && rightTrue ? DbInt.one : DbInt.zero;
           };
@@ -740,9 +763,11 @@ class JitCompiler {
             final rightVal = rightFn(row);
             final leftTrue =
                 (leftVal is DbInt && leftVal.value == 1) ||
+                (leftVal is DbBool && leftVal.value) ||
                 (leftVal is DbDouble && leftVal.value > 0.0);
             final rightTrue =
                 (rightVal is DbInt && rightVal.value == 1) ||
+                (rightVal is DbBool && rightVal.value) ||
                 (rightVal is DbDouble && rightVal.value > 0.0);
             return leftTrue || rightTrue ? DbInt.one : DbInt.zero;
           };
@@ -770,6 +795,7 @@ class JitCompiler {
           // print("DEBUG CASE: row=$row, condVal=$condVal");
           final isTrue =
               (condVal is DbInt && condVal.value == 1) ||
+              (condVal is DbBool && condVal.value) ||
               (condVal is DbDouble && condVal.value > 0.0) ||
               (condVal is DbText && condVal.value.toLowerCase() == 'true');
           if (isTrue) {
@@ -948,8 +974,16 @@ class JitCompiler {
           final d = dt.day.toString().padLeft(2, '0');
           return DbText('${dt.year}-$m-$d');
         }
+        if (name == 'not' && argFns.length == 1) {
+          final v = argFns[0](row);
+          if (v is DbNull) return const DbNull();
+          final isTrue = (v is DbBool && v.value) ||
+              (v is DbInt && v.value != 0) ||
+              (v is DbDouble && v.value != 0.0);
+          return isTrue ? DbInt.zero : DbInt.one;
+        }
         if (name == 'gen_random_uuid' || name == 'uuid') {
-          final r = math.Random();
+          final r = math.Random.secure();
           final u = List<int>.generate(16, (_) => r.nextInt(256));
           u[6] = (u[6] & 0x0f) | 0x40;
           u[8] = (u[8] & 0x3f) | 0x80;

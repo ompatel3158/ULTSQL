@@ -1356,6 +1356,8 @@ class SubqueryContext {
     }
   }
 
+  static bool get hasActiveContext => _contextStack.isNotEmpty;
+
   static DbValue? lookup(String name) {
     final lowerName = name.toLowerCase();
     for (int i = _contextStack.length - 1; i >= 0; i--) {

@@ -266,15 +266,14 @@ class Aes256 {
   Aes256(Uint8List key) : _expandedKey = _expandKey(key);
 
   static Uint32List _expandKey(Uint8List key) {
-    final keyBytes = Uint8List(32);
-    if (key.length == 32) {
-      keyBytes.setAll(0, key);
-    } else {
-      // Deterministically pad or derive a 32-byte key from key bytes
-      for (int i = 0; i < 32; i++) {
-        keyBytes[i] = key.isEmpty ? 0 : key[i % key.length] ^ (i * 17);
-      }
+    if (key.length != 32) {
+      throw ArgumentError.value(
+        key.length,
+        'key.length',
+        'AES-256 requires a 32-byte key.',
+      );
     }
+    final keyBytes = Uint8List.fromList(key);
 
     final w = Uint32List(60);
     for (int i = 0; i < 8; i++) {
@@ -318,7 +317,13 @@ class Aes256 {
       }
       w[i] = w[i - 8] ^ temp;
     }
+    keyBytes.fillRange(0, keyBytes.length, 0);
     return w;
+  }
+
+  /// Zeroizes the expanded round-key schedule in memory.
+  void wipe() {
+    _expandedKey.fillRange(0, _expandedKey.length, 0);
   }
 
   void encryptBlock(Uint8List src, int srcOff, Uint8List dest, int destOff) {
@@ -478,4 +483,34 @@ class AesCtr {
       }
     }
   }
+
+  /// Performs CTR encrypt/decrypt in-place using a unique 16-byte IV/nonce.
+  void cryptWithIv(Uint8List iv, Uint8List data) {
+    if (iv.length != 16) {
+      throw ArgumentError.value(iv.length, 'iv.length', 'AES-CTR IV must be 16 bytes.');
+    }
+    final counterBlock = Uint8List.fromList(iv);
+    final keystream = Uint8List(16);
+
+    int offset = 0;
+    while (offset < data.length) {
+      aes.encryptBlock(counterBlock, 0, keystream, 0);
+      final chunk = (data.length - offset) < 16 ? (data.length - offset) : 16;
+      for (int j = 0; j < chunk; j++) {
+        data[offset + j] ^= keystream[j];
+      }
+      offset += chunk;
+      // Increment 128-bit big-endian counter block.
+      for (int b = 15; b >= 0; b--) {
+        final next = (counterBlock[b] + 1) & 0xFF;
+        counterBlock[b] = next;
+        if (next != 0) break;
+      }
+    }
+    counterBlock.fillRange(0, counterBlock.length, 0);
+    keystream.fillRange(0, keystream.length, 0);
+  }
+
+  /// Zeroizes the underlying AES-256 expanded key schedule.
+  void wipe() => aes.wipe();
 }

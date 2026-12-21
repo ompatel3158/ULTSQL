@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import '../cache/crypto_security.dart';
 
 class TrigramPosting {
   final int pageId;
@@ -28,11 +30,18 @@ class TrigramPosting {
 class TrigramIndex {
   final String indexPath;
   final bool autoSave;
+  final Uint8List? encryptionKey;
+  final Uint8List? authKey;
   final Map<String, List<TrigramPosting>> index = {};
   static final Map<String, Map<String, List<TrigramPosting>>> _memoryRegistry =
       {};
 
-  TrigramIndex({required this.indexPath, this.autoSave = true});
+  TrigramIndex({
+    required this.indexPath,
+    this.autoSave = true,
+    this.encryptionKey,
+    this.authKey,
+  });
 
   /// Extracts all 3-character n-grams from the given text
   static Set<String> extractTrigrams(String text) {
@@ -76,9 +85,25 @@ class TrigramIndex {
     if (identical(0, 0.0)) return;
     final file = File(indexPath);
     if (file.existsSync()) {
+      final rawBytes = file.readAsBytesSync();
+      Map<String, dynamic> data;
+      if (encryptionKey != null && authKey != null) {
+        final plain = CryptoSecurity.decryptEnvelopeBytes(
+          rawBytes,
+          encryptionKey!,
+          authKey!,
+          'aux:trigram',
+          filePath: indexPath,
+        );
+        data = json.decode(utf8.decode(plain)) as Map<String, dynamic>;
+      } else {
+        try {
+          data = json.decode(utf8.decode(rawBytes)) as Map<String, dynamic>;
+        } catch (_) {
+          return;
+        }
+      }
       try {
-        final content = file.readAsStringSync();
-        final Map<String, dynamic> data = json.decode(content);
         index.clear();
         data.forEach((tri, postingsList) {
           final postings = (postingsList as List)
@@ -108,7 +133,19 @@ class TrigramIndex {
     index.forEach((tri, postings) {
       data[tri] = postings.map((p) => p.toJson()).toList();
     });
-    file.writeAsStringSync(json.encode(data));
+    final jsonBytes = Uint8List.fromList(utf8.encode(json.encode(data)));
+    if (encryptionKey != null && authKey != null) {
+      file.writeAsBytesSync(
+        CryptoSecurity.encryptEnvelopeBytes(
+          jsonBytes,
+          encryptionKey!,
+          authKey!,
+          'aux:trigram',
+        ),
+      );
+    } else {
+      file.writeAsBytesSync(jsonBytes);
+    }
   }
 
   void addDocumentSync(String text, int pageId, int slotId) {

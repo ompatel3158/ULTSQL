@@ -200,18 +200,27 @@ class CompressedColumnStore {
   }
 
   List<DbValue> _decodeRle(Uint8List payload, int expectedCount) {
-    List<DbValue> res = [];
+    final List<DbValue> res = [];
     int offset = 0;
     final bd = ByteData.sublistView(payload);
 
     while (offset < payload.length && res.length < expectedCount) {
-      int len = payload[offset];
+      final int len = payload[offset];
       offset += 1;
+      if (offset + len + 4 > payload.length) {
+        throw const FormatException('Corrupted RLE columnar block: truncated entry.');
+      }
       final val = DbValue.fromBytes(bd, offset, len);
       offset += len;
 
-      int runLength = bd.getUint32(offset);
+      final int runLength = bd.getUint32(offset);
       offset += 4;
+      final remaining = expectedCount - res.length;
+      if (runLength > remaining) {
+        throw FormatException(
+          'Corrupted RLE columnar block: runLength $runLength exceeds remaining count $remaining.',
+        );
+      }
 
       for (int i = 0; i < runLength; i++) {
         res.add(val);
@@ -257,23 +266,40 @@ class CompressedColumnStore {
   }
 
   List<DbValue> _decodeDictionary(Uint8List payload, int expectedCount) {
-    List<DbValue> res = [];
+    final List<DbValue> res = [];
+    if (payload.length < 2) {
+      throw const FormatException('Corrupted dictionary columnar block: header truncated.');
+    }
     final bd = ByteData.sublistView(payload);
 
-    int numKeys = bd.getUint16(0);
+    final int numKeys = bd.getUint16(0);
     int offset = 2;
 
-    List<DbValue> dict = [];
+    final List<DbValue> dict = [];
     for (int i = 0; i < numKeys; i++) {
-      int len = payload[offset];
+      if (offset >= payload.length) {
+        throw const FormatException('Corrupted dictionary columnar block: truncated dictionary.');
+      }
+      final int len = payload[offset];
       offset += 1;
+      if (offset + len > payload.length) {
+        throw const FormatException('Corrupted dictionary columnar block: entry out of bounds.');
+      }
       dict.add(DbValue.fromBytes(bd, offset, len));
       offset += len;
     }
 
+    if (offset + expectedCount * 4 > payload.length) {
+      throw const FormatException('Corrupted dictionary columnar block: index array truncated.');
+    }
     for (int i = 0; i < expectedCount; i++) {
-      int idx = bd.getUint32(offset);
+      final int idx = bd.getUint32(offset);
       offset += 4;
+      if (idx >= dict.length) {
+        throw FormatException(
+          'Corrupted dictionary columnar block: index $idx out of range (dict size ${dict.length}).',
+        );
+      }
       res.add(dict[idx]);
     }
 

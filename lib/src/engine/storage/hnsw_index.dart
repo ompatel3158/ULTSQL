@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
+import 'package:ultsql/src/engine/cache/crypto_security.dart';
 import 'package:ultsql/src/engine/executor/value.dart';
 
 class HnswNode {
@@ -55,6 +57,8 @@ class HnswIndex {
   final List<HnswNode> nodes = [];
   int? enterNodeId;
   int enterLevel = -1;
+  final Uint8List? encryptionKey;
+  final Uint8List? authKey;
   final Random _random = Random(42); // Seeded for deterministic testing
 
   HnswIndex({
@@ -65,14 +69,37 @@ class HnswIndex {
     this.efSearch = 32,
     this.autoSave = false,
     this.metric = 'euclidean',
+    this.encryptionKey,
+    this.authKey,
   }) : mL = 1.0 / log(16); // M is 16
 
   void initSync() {
     if (indexPath.startsWith(':memory:') || identical(0, 0.0)) return;
     final file = File(indexPath);
     if (file.existsSync()) {
+      final rawBytes = file.readAsBytesSync();
+      if (encryptionKey != null && authKey != null) {
+        final plain = CryptoSecurity.decryptEnvelopeBytes(
+          rawBytes,
+          encryptionKey!,
+          authKey!,
+          'aux:hnsw',
+          filePath: indexPath,
+        );
+        final data = json.decode(utf8.decode(plain));
+        nodes.clear();
+        for (final item in data['nodes']) {
+          nodes.add(HnswNode.fromJson(item));
+        }
+        enterNodeId = data['enterNodeId'];
+        enterLevel = data['enterLevel'];
+        if (metric == 'euclidean' && data['metric'] != null) {
+          metric = data['metric'];
+        }
+        return;
+      }
       try {
-        final content = file.readAsStringSync();
+        final content = utf8.decode(rawBytes);
         final data = json.decode(content);
         nodes.clear();
         for (final item in data['nodes']) {
@@ -101,7 +128,19 @@ class HnswIndex {
       'metric': metric,
       'nodes': nodes.map((n) => n.toJson()).toList(),
     };
-    file.writeAsStringSync(json.encode(data));
+    final jsonBytes = Uint8List.fromList(utf8.encode(json.encode(data)));
+    if (encryptionKey != null && authKey != null) {
+      file.writeAsBytesSync(
+        CryptoSecurity.encryptEnvelopeBytes(
+          jsonBytes,
+          encryptionKey!,
+          authKey!,
+          'aux:hnsw',
+        ),
+      );
+    } else {
+      file.writeAsBytesSync(jsonBytes);
+    }
   }
 
   double _calculateDistance(DbVector a, DbVector b) {

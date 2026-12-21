@@ -124,13 +124,21 @@ class RecordSerializer {
         bd.setInt64(currentOffset + 1, val.value.millisecondsSinceEpoch);
         currentOffset += 9;
       } else if (val is DbBlob) {
-        dest[currentOffset] = 11;
-        dest.setRange(
-          currentOffset + 1,
-          currentOffset + 1 + val.value.length,
-          val.value,
-        );
-        currentOffset += 1 + val.value.length;
+        if (toastManager != null && val.value.length > 1024) {
+          final startPage = toastManager.writeDataSync(val.value);
+          dest[currentOffset] = 13; // TOAST Blob
+          bd.setUint32(currentOffset + 1, startPage);
+          bd.setUint32(currentOffset + 5, val.value.length);
+          currentOffset += 9;
+        } else {
+          dest[currentOffset] = 11;
+          dest.setRange(
+            currentOffset + 1,
+            currentOffset + 1 + val.value.length,
+            val.value,
+          );
+          currentOffset += 1 + val.value.length;
+        }
       } else if (val is DbDecimal) {
         dest[currentOffset] = 12;
         bd.setFloat64(currentOffset + 1, val.value);
@@ -232,13 +240,21 @@ class RecordSerializer {
         }
         currentOffset += 1 + vLen * 8;
       } else if (val is Uint8List) {
-        dest[currentOffset] = 11;
-        dest.setRange(
-          currentOffset + 1,
-          currentOffset + 1 + val.length,
-          val,
-        );
-        currentOffset += 1 + val.length;
+        if (toastManager != null && val.length > 1024) {
+          final startPage = toastManager.writeDataSync(val);
+          dest[currentOffset] = 13; // TOAST Blob
+          bd.setUint32(currentOffset + 1, startPage);
+          bd.setUint32(currentOffset + 5, val.length);
+          currentOffset += 9;
+        } else {
+          dest[currentOffset] = 11;
+          dest.setRange(
+            currentOffset + 1,
+            currentOffset + 1 + val.length,
+            val,
+          );
+          currentOffset += 1 + val.length;
+        }
       } else if (val is Map || (val is List && val is! List<double>)) {
         dest[currentOffset] = 5;
         final jsonStr = json.encode(val);
@@ -294,6 +310,22 @@ class RecordSerializer {
             dest[currentOffset] = 3;
             dest.setRange(currentOffset + 1, currentOffset + 1 + bytes.length, bytes);
             currentOffset += 1 + bytes.length;
+          }
+        } else if (val is DbBlob) {
+          if (toastManager != null && val.value.length > 1024) {
+            final startPage = toastManager.writeDataSync(val.value);
+            dest[currentOffset] = 13; // TOAST Blob
+            bd.setUint32(currentOffset + 1, startPage);
+            bd.setUint32(currentOffset + 5, val.value.length);
+            currentOffset += 9;
+          } else {
+            dest[currentOffset] = 11;
+            dest.setRange(
+              currentOffset + 1,
+              currentOffset + 1 + val.value.length,
+              val.value,
+            );
+            currentOffset += 1 + val.value.length;
           }
         } else {
           final bytes = val.toBytes();
@@ -490,6 +522,13 @@ class RecordSerializer {
             final bytes = toastManager.readDataSync(startPage, totalSize);
             list[i] = DbJson.fromBytes(bytes);
           }
+        } else if (typeCode == 13) {
+          if (toastManager != null) {
+            final startPage = data.getUint32(absOffset + 1);
+            final totalSize = data.getUint32(absOffset + 5);
+            final bytes = toastManager.readDataSync(startPage, totalSize);
+            list[i] = DbBlob(bytes);
+          }
         } else {
           list[i] = DbValue.fromBytes(data, absOffset, len);
         }
@@ -548,6 +587,14 @@ class RecordSerializer {
         final totalSize = data.getUint32(absOffset + 5);
         final bytes = toastManager.readDataSync(startPage, totalSize);
         return DbJson.fromBytes(bytes);
+      }
+      return DbNull();
+    } else if (typeCode == 13) {
+      if (toastManager != null) {
+        final startPage = data.getUint32(absOffset + 1);
+        final totalSize = data.getUint32(absOffset + 5);
+        final bytes = toastManager.readDataSync(startPage, totalSize);
+        return DbBlob(bytes);
       }
       return DbNull();
     }
@@ -890,6 +937,7 @@ class RowTableFile {
       cache.unpinPageSync(filePath, lastPageId, isDirty: false);
       final newPageId = pageCount;
       final newPage = cache.pinPageSync(filePath, newPageId);
+      cache.logPageBeforeModifySync(filePath, newPageId);
       SlottedPageHelper.initPage(newPage, maxPayloadSize);
       final ok = SlottedPageHelper.insertRecordDirect(
         newPage,
@@ -1244,6 +1292,11 @@ class RowTableFile {
             final totalSize = data.getUint32(absOffset + 5);
             final bytes = toastManager.readDataSync(startPage, totalSize);
             list[colIdx] = DbJson.fromBytes(bytes);
+          } else if (typeCode == 13) {
+            final startPage = data.getUint32(absOffset + 1);
+            final totalSize = data.getUint32(absOffset + 5);
+            final bytes = toastManager.readDataSync(startPage, totalSize);
+            list[colIdx] = DbBlob(bytes);
           } else {
             list[colIdx] = DbValue.fromBytes(data, absOffset, len);
           }
@@ -1293,6 +1346,11 @@ class RowTableFile {
             final totalSize = data.getUint32(startOffset + 5);
             final bytes = toastManager.readDataSync(startPage, totalSize);
             list[colIdx] = DbJson.fromBytes(bytes);
+          } else if (typeCode == 13) {
+            final startPage = data.getUint32(startOffset + 1);
+            final totalSize = data.getUint32(startOffset + 5);
+            final bytes = toastManager.readDataSync(startPage, totalSize);
+            list[colIdx] = DbBlob(bytes);
           } else {
             list[colIdx] = DbValue.fromBytes(data, startOffset, len);
           }
@@ -1459,7 +1517,11 @@ class ColumnTableFile {
   String getColumnFilePath(int colIndex) =>
       '$dbDirectory/$tableName.col_$colIndex';
 
-  void insertSync(List<DbValue> row) {
+  int insertSync(List<DbValue> row) {
+    final col0Path = schema.columnNames.isNotEmpty ? getColumnFilePath(0) : null;
+    final logicalRowIndex =
+        col0Path != null ? (cache.getCachedColumnRowCount(col0Path) ?? getRowCountSync()) : 0;
+    final maxPayload = cache.maxPagePayloadSize;
     for (int i = 0; i < row.length; i++) {
       final val = row[i];
       final colFilePath = getColumnFilePath(i);
@@ -1469,25 +1531,157 @@ class ColumnTableFile {
 
       if (pageCount == 0) {
         final page = cache.pinPageSync(colFilePath, 0);
-        SlottedPageHelper.initPage(page);
-        SlottedPageHelper.insertRecord(page, valBytes);
-        cache.unpinPageSync(colFilePath, 0, isDirty: true);
+        cache.logPageBeforeModifySync(colFilePath, 0);
+        SlottedPageHelper.initPage(page, maxPayload);
+        final ok = SlottedPageHelper.insertRecord(page, valBytes);
+        cache.unpinPageSync(colFilePath, 0, isDirty: ok);
+        if (!ok) {
+          throw DatabaseIntegrityException(
+            'Columnar value size (${valBytes.length} bytes) exceeds page capacity.',
+          );
+        }
         continue;
       }
 
       // Try inserting into last page first
       final lastPageId = pageCount - 1;
       final page = cache.pinPageSync(colFilePath, lastPageId);
+      cache.logPageBeforeModifySync(colFilePath, lastPageId);
       final success = SlottedPageHelper.insertRecord(page, valBytes);
       cache.unpinPageSync(colFilePath, lastPageId, isDirty: success);
 
       if (!success) {
         // Create new page
         final newPage = cache.pinPageSync(colFilePath, pageCount);
-        SlottedPageHelper.initPage(newPage);
-        SlottedPageHelper.insertRecord(newPage, valBytes);
-        cache.unpinPageSync(colFilePath, pageCount, isDirty: true);
+        cache.logPageBeforeModifySync(colFilePath, pageCount);
+        SlottedPageHelper.initPage(newPage, maxPayload);
+        final ok = SlottedPageHelper.insertRecord(newPage, valBytes);
+        cache.unpinPageSync(colFilePath, pageCount, isDirty: ok);
+        if (!ok) {
+          throw DatabaseIntegrityException(
+            'Columnar value size (${valBytes.length} bytes) exceeds page capacity.',
+          );
+        }
       }
+    }
+    if (col0Path != null) {
+      cache.setCachedColumnRowCount(col0Path, logicalRowIndex + 1);
+    }
+    return logicalRowIndex;
+  }
+
+  /// Inserts multiple rows into columnar storage and returns the starting logical row index.
+  int insertBatchSync(List<List<DbValue>> rows) {
+    final col0Path = schema.columnNames.isNotEmpty ? getColumnFilePath(0) : null;
+    final startLogicalRow =
+        col0Path != null ? (cache.getCachedColumnRowCount(col0Path) ?? getRowCountSync()) : 0;
+    if (rows.isEmpty) return startLogicalRow;
+    final numCols = schema.columnNames.length;
+    final maxPayload = cache.maxPagePayloadSize;
+    for (int colIdx = 0; colIdx < numCols; colIdx++) {
+      final colFilePath = getColumnFilePath(colIdx);
+      int pageCount = cache.getActualPageCountSync(colFilePath);
+      int curPageId = pageCount == 0 ? 0 : pageCount - 1;
+      Page curPage = cache.pinPageSync(colFilePath, curPageId);
+      cache.logPageBeforeModifySync(colFilePath, curPageId);
+      if (pageCount == 0) {
+        SlottedPageHelper.initPage(curPage, maxPayload);
+        pageCount = 1;
+      }
+      bool curDirty = false;
+      for (int r = 0; r < rows.length; r++) {
+        final val = colIdx < rows[r].length ? rows[r][colIdx] : const DbNull();
+        final valBytes = val.toBytes();
+        if (!SlottedPageHelper.insertRecord(curPage, valBytes)) {
+          cache.unpinPageSync(colFilePath, curPageId, isDirty: curDirty);
+          curPageId = pageCount;
+          curPage = cache.pinPageSync(colFilePath, curPageId);
+          cache.logPageBeforeModifySync(colFilePath, curPageId);
+          SlottedPageHelper.initPage(curPage, maxPayload);
+          pageCount++;
+          curDirty = false;
+          if (!SlottedPageHelper.insertRecord(curPage, valBytes)) {
+            cache.unpinPageSync(colFilePath, curPageId, isDirty: false);
+            throw DatabaseIntegrityException(
+              'Columnar value size (${valBytes.length} bytes) exceeds page capacity.',
+            );
+          }
+        }
+        curDirty = true;
+      }
+      cache.unpinPageSync(colFilePath, curPageId, isDirty: curDirty);
+    }
+    if (col0Path != null) {
+      cache.setCachedColumnRowCount(col0Path, startLogicalRow + rows.length);
+    }
+    return startLogicalRow;
+  }
+
+  /// Counts total rows stored in column 0 (all columns stay aligned by logical row index).
+  int getRowCountSync() {
+    if (schema.columnNames.isEmpty) return 0;
+    final colFilePath = getColumnFilePath(0);
+    final cached = cache.getCachedColumnRowCount(colFilePath);
+    if (cached != null) return cached;
+    final pageCount = cache.getActualPageCountSync(colFilePath);
+    int total = 0;
+    for (int p = 0; p < pageCount; p++) {
+      final page = cache.pinPageSync(colFilePath, p);
+      total += SlottedPageHelper.getRowCount(page);
+      cache.unpinPageSync(colFilePath, p, isDirty: false);
+    }
+    cache.setCachedColumnRowCount(colFilePath, total);
+    return total;
+  }
+
+  /// Computes cumulative row counts per page for a column file (for O(log P) random row access).
+  List<int> buildPagePrefixCountsSync(int colIndex) {
+    final colFilePath = getColumnFilePath(colIndex);
+    final pageCount = cache.getActualPageCountSync(colFilePath);
+    final prefix = List<int>.filled(pageCount, 0);
+    int running = 0;
+    for (int p = 0; p < pageCount; p++) {
+      final page = cache.pinPageSync(colFilePath, p);
+      running += SlottedPageHelper.getRowCount(page);
+      prefix[p] = running;
+      cache.unpinPageSync(colFilePath, p, isDirty: false);
+    }
+    return prefix;
+  }
+
+  /// Reads a single column value at the given 0-based logical row index using precomputed prefix counts.
+  DbValue? readValueAtLogicalIndexSync(
+    int colIndex,
+    List<int> prefixCounts,
+    int logicalRowIndex,
+  ) {
+    if (logicalRowIndex < 0 ||
+        prefixCounts.isEmpty ||
+        logicalRowIndex >= prefixCounts.last) {
+      return null;
+    }
+    int lo = 0;
+    int hi = prefixCounts.length - 1;
+    while (lo < hi) {
+      final mid = (lo + hi) >> 1;
+      if (prefixCounts[mid] <= logicalRowIndex) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    final pageId = lo;
+    final prevTotal = pageId == 0 ? 0 : prefixCounts[pageId - 1];
+    final slotId = logicalRowIndex - prevTotal;
+    final colFilePath = getColumnFilePath(colIndex);
+    final page = cache.pinPageSync(colFilePath, pageId);
+    try {
+      final recBytes = SlottedPageHelper.getRecord(page, slotId);
+      if (recBytes == null) return null;
+      final data = ByteData.sublistView(recBytes);
+      return DbValue.fromBytes(data, 0, recBytes.length);
+    } finally {
+      cache.unpinPageSync(colFilePath, pageId, isDirty: false);
     }
   }
 

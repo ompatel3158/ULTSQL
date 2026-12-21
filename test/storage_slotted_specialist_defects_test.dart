@@ -30,12 +30,12 @@ void main() {
       final cache = PageCache(dbDirectory: testDir, maxCapacity: 100);
       final table = RowTableFile(cache: cache, tableName: 'wide_test', dbDirectory: testDir);
 
-      // Create a wide record using raw bytes that exceed the 4096-byte page capacity (4091B max payload)
-      final hugeBlob = Uint8List(5000);
-      hugeBlob.fillRange(0, hugeBlob.length, 42);
+      // Create a wide non-TOASTable record (600 INT64 values > 4091B max slotted page payload).
+      // (Single >1KB BLOBs now transparently spill to TOAST overflow pages.)
+      final wideRow = List<DbValue>.generate(600, (i) => DbInt(0x100000000 + i));
 
       expect(
-        () => table.insertSync([DbInt(1), DbBlob(hugeBlob)]),
+        () => table.insertSync(wideRow),
         throwsA(isA<DatabaseIntegrityException>()),
       );
     });

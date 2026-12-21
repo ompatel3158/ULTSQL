@@ -37,14 +37,21 @@ class Pager {
   final String filePath;
   RandomAccessFile? _file;
   RandomAccessFile? _authFile;
+  RandomAccessFile? _ivFile;
   final int pageSize;
   int _virtualPageCount = -1;
   Uint8List? encryptionKey;
   Uint8List? authKey;
+  Uint8List? _fileEncKey;
+  Uint8List? _fileAuthKey;
+  Uint8List? _lastMasterEncRef;
+  AesCtr? _fileAesCtr;
+  late final String _fileDomain;
   AuthEnvelopeMode authEnvelopeMode = AuthEnvelopeMode.inPage;
   late final bool _isMemoryMode;
   final Map<int, Uint8List> _memoryPages = {};
   final Map<int, Uint8List> _memoryAuthTags = {};
+  final Map<int, Uint8List> _memoryIvs = {};
   final Map<int, Page> cachedPages = {};
   final List<Page?> pageTable = List<Page?>.filled(1024, null, growable: true);
   Page? lastPage;
@@ -79,19 +86,196 @@ class Pager {
     lastPage = null;
   }
 
-  bool get hasOpenFile => _file != null || _authFile != null;
+  bool get hasOpenFile => _file != null || _authFile != null || _ivFile != null;
 
   Pager(this.filePath, {this.pageSize = 4096}) {
     _isMemoryMode = filePath.startsWith(':memory:') || identical(0, 0.0);
+    final segments = filePath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    _fileDomain = (segments.isEmpty ? filePath : segments.last).toLowerCase();
   }
+
+  void setKeys(Uint8List encKey, Uint8List macKey, AuthEnvelopeMode mode) {
+    authEnvelopeMode = mode;
+    encryptionKey = encKey;
+    authKey = macKey;
+    if (!identical(_lastMasterEncRef, encKey) || _fileAesCtr == null) {
+      wipeKeys(clearMasterRefs: false);
+      _lastMasterEncRef = encKey;
+      _fileEncKey = CryptoSecurity.deriveSubkey(encKey, 'page_enc:$_fileDomain');
+      _fileAuthKey = CryptoSecurity.deriveSubkey(macKey, 'page_auth:$_fileDomain');
+      _fileAesCtr = AesCtr(_fileEncKey!);
+      _recoverPendingPageJournalSync();
+    }
+  }
+
+  static const List<int> _pgjMagic = [
+    0x55, 0x4c, 0x54, 0x50, 0x47, 0x4a, 0x31, 0x00, // "ULTPGJ1\0"
+  ];
+
+  void _writeEncryptedBatchCrashSafeSync(
+    int startPageId,
+    Uint8List encryptedBuffer,
+    List<Uint8List> ivs,
+    List<Uint8List>? companionTags,
+  ) {
+    final pageCount = ivs.length;
+    final hasCompanion = companionTags != null;
+    final entrySize = 16 + pageSize + (hasCompanion ? 32 : 0);
+    final jFile = File(_sidecarPath('.pgj'));
+    try {
+      final header = ByteData(16)
+        ..setUint32(8, startPageId, Endian.big)
+        ..setUint32(12, pageCount, Endian.big);
+      final hBytes = header.buffer.asUint8List();
+      hBytes.setRange(0, 8, _pgjMagic);
+      final payload = Uint8List(16 + pageCount * entrySize);
+      payload.setRange(0, 16, hBytes);
+      int pos = 16;
+      for (int i = 0; i < pageCount; i++) {
+        payload.setRange(pos, pos + 16, ivs[i]);
+        pos += 16;
+        payload.setRange(
+          pos,
+          pos + pageSize,
+          encryptedBuffer,
+          i * pageSize,
+        );
+        pos += pageSize;
+        if (hasCompanion) {
+          payload.setRange(pos, pos + 32, companionTags[i]);
+          pos += 32;
+        }
+      }
+      final raf = jFile.openSync(mode: FileMode.write);
+      try {
+        raf.writeFromSync(payload);
+        raf.flushSync();
+      } finally {
+        raf.closeSync();
+      }
+    } catch (_) {}
+
+    if (hasCompanion) {
+      _ensureAuthFileOpenSync();
+      if (_authFile != null) {
+        _authFile!.setPositionSync(startPageId * 32);
+        for (int i = 0; i < pageCount; i++) {
+          _authFile!.writeFromSync(companionTags[i]);
+        }
+        _authFile!.flushSync();
+      }
+    }
+    _ensureIvFileOpenSync();
+    if (_ivFile != null) {
+      _ivFile!.setPositionSync(startPageId * 16);
+      for (int i = 0; i < pageCount; i++) {
+        _ivFile!.writeFromSync(ivs[i]);
+      }
+      _ivFile!.flushSync();
+    }
+    _file!.setPositionSync(startPageId * pageSize);
+    _file!.writeFromSync(encryptedBuffer);
+    _file!.flushSync();
+
+    try {
+      if (jFile.existsSync()) jFile.deleteSync();
+    } catch (_) {}
+  }
+
+  void _recoverPendingPageJournalSync() {
+    if (_isMemoryMode) return;
+    final jFile = File(_sidecarPath('.pgj'));
+    if (!jFile.existsSync()) return;
+    try {
+      final bytes = jFile.readAsBytesSync();
+      if (bytes.length < 16) {
+        jFile.deleteSync();
+        return;
+      }
+      for (int i = 0; i < 8; i++) {
+        if (bytes[i] != _pgjMagic[i]) {
+          jFile.deleteSync();
+          return;
+        }
+      }
+      final bd = ByteData.sublistView(bytes);
+      final startPageId = bd.getUint32(8, Endian.big);
+      final pageCount = bd.getUint32(12, Endian.big);
+      final hasCompanion = authEnvelopeMode == AuthEnvelopeMode.companion && authKey != null;
+      final entrySize = 16 + pageSize + (hasCompanion ? 32 : 0);
+      if (pageCount == 0 || bytes.length != 16 + pageCount * entrySize) {
+        // Torn journal written before touching .iv/.db — discard safely.
+        jFile.deleteSync();
+        return;
+      }
+      _ensureOpenSync();
+      _ensureIvFileOpenSync();
+      if (hasCompanion) _ensureAuthFileOpenSync();
+      int pos = 16;
+      for (int i = 0; i < pageCount; i++) {
+        final curPageId = startPageId + i;
+        final iv = Uint8List.sublistView(bytes, pos, pos + 16);
+        pos += 16;
+        final pageBytes = Uint8List.sublistView(bytes, pos, pos + pageSize);
+        pos += pageSize;
+        if (hasCompanion && _authFile != null) {
+          final tag = Uint8List.sublistView(bytes, pos, pos + 32);
+          pos += 32;
+          _authFile!.setPositionSync(curPageId * 32);
+          _authFile!.writeFromSync(tag);
+        } else if (hasCompanion) {
+          pos += 32;
+        }
+        if (_ivFile != null) {
+          _ivFile!.setPositionSync(curPageId * 16);
+          _ivFile!.writeFromSync(iv);
+        }
+        if (_file != null) {
+          _file!.setPositionSync(curPageId * pageSize);
+          _file!.writeFromSync(pageBytes);
+        }
+      }
+      _authFile?.flushSync();
+      _ivFile?.flushSync();
+      _file?.flushSync();
+      jFile.deleteSync();
+    } catch (_) {}
+  }
+
+  void _ensureKeysDerived() {
+    if (encryptionKey == null) return;
+    if (_fileAesCtr == null || !identical(_lastMasterEncRef, encryptionKey)) {
+      final macMaster = authKey ?? encryptionKey!;
+      setKeys(encryptionKey!, macMaster, authEnvelopeMode);
+    }
+  }
+
+  void wipeKeys({bool clearMasterRefs = true}) {
+    _fileAesCtr?.wipe();
+    _fileAesCtr = null;
+    if (_fileEncKey != null) {
+      CryptoSecurity.wipe(_fileEncKey!);
+      _fileEncKey = null;
+    }
+    if (_fileAuthKey != null) {
+      CryptoSecurity.wipe(_fileAuthKey!);
+      _fileAuthKey = null;
+    }
+    _lastMasterEncRef = null;
+    if (clearMasterRefs) {
+      encryptionKey = null;
+      authKey = null;
+    }
+  }
+
+  String _sidecarPath(String ext) => filePath.endsWith('.db')
+      ? '${filePath.substring(0, filePath.length - 3)}$ext'
+      : '$filePath$ext';
 
   void _ensureAuthFileOpenSync() {
     if (_isMemoryMode || _authFile != null) return;
     try {
-      final authPath = filePath.endsWith('.db')
-          ? '${filePath.substring(0, filePath.length - 3)}.auth'
-          : '$filePath.auth';
-      final file = File(authPath);
+      final file = File(_sidecarPath('.auth'));
       if (!file.existsSync()) {
         file.createSync(recursive: true);
       }
@@ -101,10 +285,43 @@ class Pager {
     }
   }
 
-  void _cryptPage(int pageId, Uint8List buffer) {
-    if (encryptionKey == null) return;
-    final aesCtr = AesCtr(encryptionKey!);
-    aesCtr.cryptPage(pageId, buffer);
+  void _ensureIvFileOpenSync() {
+    if (_isMemoryMode || _ivFile != null) return;
+    try {
+      final file = File(_sidecarPath('.iv'));
+      if (!file.existsSync()) {
+        file.createSync(recursive: true);
+      }
+      _ivFile = file.openSync(mode: FileMode.append);
+    } catch (_) {
+      _ivFile = null;
+    }
+  }
+
+  void _writeIvSync(int pageId, Uint8List iv) {
+    if (_isMemoryMode) {
+      _memoryIvs[pageId] = Uint8List.fromList(iv);
+      return;
+    }
+    _ensureIvFileOpenSync();
+    if (_ivFile != null) {
+      _ivFile!.setPositionSync(pageId * 16);
+      _ivFile!.writeFromSync(iv);
+    }
+  }
+
+  Uint8List? _readIvSync(int pageId) {
+    if (_isMemoryMode) {
+      return _memoryIvs[pageId];
+    }
+    _ensureIvFileOpenSync();
+    if (_ivFile != null && _ivFile!.lengthSync() >= (pageId + 1) * 16) {
+      _ivFile!.setPositionSync(pageId * 16);
+      final iv = Uint8List(16);
+      final n = _ivFile!.readIntoSync(iv);
+      if (n == 16) return iv;
+    }
+    return null;
   }
 
   void openSync() {
@@ -178,39 +395,55 @@ class Pager {
           }
         }
         if (!isBlank) {
-          if (authEnvelopeMode == AuthEnvelopeMode.inPage) {
-            if (authKey != null) {
-              final tag = buffer.sublist(4064, 4096);
-              final payload =
-                  Uint8List.view(buffer.buffer, buffer.offsetInBytes, 4064);
-              if (!CryptoSecurity.verifyPageHmac(
-                  authKey!, pageId, payload, tag)) {
-                throw DatabaseIntegrityException(
-                  "Cryptographic verification failed: page data has been tampered with or corrupted",
-                  pageId: pageId,
-                  filePath: filePath,
-                );
-              }
-            }
-            final payload =
-                Uint8List.view(buffer.buffer, buffer.offsetInBytes, 4064);
-            _cryptPage(pageId, payload);
-            buffer.fillRange(4064, 4096, 0);
-          } else {
-            if (authKey != null) {
-              final tag = _memoryAuthTags[pageId];
-              if (tag != null &&
-                  !CryptoSecurity.verifyPageHmac(
-                      authKey!, pageId, buffer, tag)) {
-                throw DatabaseIntegrityException(
-                  "Cryptographic verification failed: page data has been tampered with or corrupted",
-                  pageId: pageId,
-                  filePath: filePath,
-                );
-              }
-            }
-            _cryptPage(pageId, buffer);
+        if (authEnvelopeMode == AuthEnvelopeMode.inPage) {
+          _ensureKeysDerived();
+          final iv = _readIvSync(pageId);
+          final payload =
+              Uint8List.view(buffer.buffer, buffer.offsetInBytes, 4064);
+          if (iv == null) {
+            throw DatabaseIntegrityException(
+              "Missing page IV sidecar entry",
+              pageId: pageId,
+              filePath: filePath,
+            );
           }
+          if (authKey != null) {
+            final tag = buffer.sublist(4064, 4096);
+            if (!CryptoSecurity.verifyPageHmacWithIv(
+                _fileAuthKey!, pageId, iv, payload, tag)) {
+              throw DatabaseIntegrityException(
+                "Cryptographic verification failed: page data has been tampered with or corrupted",
+                pageId: pageId,
+                filePath: filePath,
+              );
+            }
+          }
+          _fileAesCtr!.cryptWithIv(iv, payload);
+          buffer.fillRange(4064, 4096, 0);
+        } else {
+          _ensureKeysDerived();
+          final iv = _readIvSync(pageId);
+          if (iv == null) {
+            throw DatabaseIntegrityException(
+              "Missing page IV sidecar entry",
+              pageId: pageId,
+              filePath: filePath,
+            );
+          }
+          if (authKey != null) {
+            final tag = _memoryAuthTags[pageId];
+            if (tag == null ||
+                !CryptoSecurity.verifyPageHmacWithIv(
+                    _fileAuthKey!, pageId, iv, buffer, tag)) {
+              throw DatabaseIntegrityException(
+                "Cryptographic verification failed: page data has been tampered with or corrupted",
+                pageId: pageId,
+                filePath: filePath,
+              );
+            }
+          }
+          _fileAesCtr!.cryptWithIv(iv, buffer);
+        }
         }
       }
       return;
@@ -239,13 +472,22 @@ class Pager {
         }
       }
       if (!isBlank) {
+        _ensureKeysDerived();
+        final iv = _readIvSync(pageId);
+        if (iv == null) {
+          throw DatabaseIntegrityException(
+            "Cryptographic verification failed: missing page IV sidecar",
+            pageId: pageId,
+            filePath: filePath,
+          );
+        }
         if (authEnvelopeMode == AuthEnvelopeMode.inPage) {
+          final payload =
+              Uint8List.view(buffer.buffer, buffer.offsetInBytes, 4064);
           if (authKey != null) {
             final tag = buffer.sublist(4064, 4096);
-            final payload =
-                Uint8List.view(buffer.buffer, buffer.offsetInBytes, 4064);
-            if (!CryptoSecurity.verifyPageHmac(
-                authKey!, pageId, payload, tag)) {
+            if (!CryptoSecurity.verifyPageHmacWithIv(
+                _fileAuthKey!, pageId, iv, payload, tag)) {
               throw DatabaseIntegrityException(
                 "Cryptographic verification failed: disk data has been tampered with or corrupted",
                 pageId: pageId,
@@ -253,29 +495,32 @@ class Pager {
               );
             }
           }
-          final payload =
-              Uint8List.view(buffer.buffer, buffer.offsetInBytes, 4064);
-          _cryptPage(pageId, payload);
+          _fileAesCtr!.cryptWithIv(iv, payload);
           buffer.fillRange(4064, 4096, 0);
         } else {
           if (authKey != null) {
             _ensureAuthFileOpenSync();
-            if (_authFile != null &&
-                _authFile!.lengthSync() >= (pageId + 1) * 32) {
-              _authFile!.setPositionSync(pageId * 32);
-              final tag = Uint8List(32);
-              _authFile!.readIntoSync(tag);
-              if (!CryptoSecurity.verifyPageHmac(
-                  authKey!, pageId, buffer, tag)) {
-                throw DatabaseIntegrityException(
-                  "Cryptographic verification failed: disk data has been tampered with or corrupted",
-                  pageId: pageId,
-                  filePath: filePath,
-                );
-              }
+            if (_authFile == null ||
+                _authFile!.lengthSync() < (pageId + 1) * 32) {
+              throw DatabaseIntegrityException(
+                "Cryptographic verification failed: missing companion auth tag",
+                pageId: pageId,
+                filePath: filePath,
+              );
+            }
+            _authFile!.setPositionSync(pageId * 32);
+            final tag = Uint8List(32);
+            _authFile!.readIntoSync(tag);
+            if (!CryptoSecurity.verifyPageHmacWithIv(
+                _fileAuthKey!, pageId, iv, buffer, tag)) {
+              throw DatabaseIntegrityException(
+                "Cryptographic verification failed: disk data has been tampered with or corrupted",
+                pageId: pageId,
+                filePath: filePath,
+              );
             }
           }
-          _cryptPage(pageId, buffer);
+          _fileAesCtr!.cryptWithIv(iv, buffer);
         }
       }
     }
@@ -287,24 +532,27 @@ class Pager {
     }
     if (_isMemoryMode) {
       if (encryptionKey != null) {
+        _ensureKeysDerived();
+        final iv = CryptoSecurity.generateIv(16);
         final encryptedBuffer = Uint8List.fromList(buffer);
         if (authEnvelopeMode == AuthEnvelopeMode.inPage) {
           final payload = Uint8List.view(
               encryptedBuffer.buffer, encryptedBuffer.offsetInBytes, 4064);
-          _cryptPage(pageId, payload);
+          _fileAesCtr!.cryptWithIv(iv, payload);
           if (authKey != null) {
-            final tag =
-                CryptoSecurity.computePageHmac(authKey!, pageId, payload);
+            final tag = CryptoSecurity.computePageHmacWithIv(
+                _fileAuthKey!, pageId, iv, payload);
             encryptedBuffer.setRange(4064, 4096, tag);
           }
         } else {
-          _cryptPage(pageId, encryptedBuffer);
+          _fileAesCtr!.cryptWithIv(iv, encryptedBuffer);
           if (authKey != null) {
-            final tag = CryptoSecurity.computePageHmac(
-                authKey!, pageId, encryptedBuffer);
+            final tag = CryptoSecurity.computePageHmacWithIv(
+                _fileAuthKey!, pageId, iv, encryptedBuffer);
             _memoryAuthTags[pageId] = tag;
           }
         }
+        _writeIvSync(pageId, iv);
         _memoryPages[pageId] = encryptedBuffer;
       } else {
         _memoryPages[pageId] = Uint8List.fromList(buffer);
@@ -318,29 +566,34 @@ class Pager {
 
     // Encrypt a copy of buffer so cache remains clear text
     if (encryptionKey != null) {
+      _ensureKeysDerived();
+      final iv = CryptoSecurity.generateIv(16);
       final encryptedBuffer = Uint8List.fromList(buffer);
+      List<Uint8List>? companionTags;
       if (authEnvelopeMode == AuthEnvelopeMode.inPage) {
         final payload = Uint8List.view(
             encryptedBuffer.buffer, encryptedBuffer.offsetInBytes, 4064);
-        _cryptPage(pageId, payload);
+        _fileAesCtr!.cryptWithIv(iv, payload);
         if (authKey != null) {
-          final tag =
-              CryptoSecurity.computePageHmac(authKey!, pageId, payload);
+          final tag = CryptoSecurity.computePageHmacWithIv(
+              _fileAuthKey!, pageId, iv, payload);
           encryptedBuffer.setRange(4064, 4096, tag);
         }
       } else {
-        _cryptPage(pageId, encryptedBuffer);
+        _fileAesCtr!.cryptWithIv(iv, encryptedBuffer);
         if (authKey != null) {
-          final tag = CryptoSecurity.computePageHmac(
-              authKey!, pageId, encryptedBuffer);
-          _ensureAuthFileOpenSync();
-          if (_authFile != null) {
-            _authFile!.setPositionSync(pageId * 32);
-            _authFile!.writeFromSync(tag);
-          }
+          companionTags = [
+            CryptoSecurity.computePageHmacWithIv(
+                _fileAuthKey!, pageId, iv, encryptedBuffer),
+          ];
         }
       }
-      _file!.writeFromSync(encryptedBuffer);
+      _writeEncryptedBatchCrashSafeSync(
+        pageId,
+        encryptedBuffer,
+        [iv],
+        companionTags,
+      );
     } else {
       _file!.writeFromSync(buffer);
     }
@@ -368,19 +621,27 @@ class Pager {
     _file!.setPositionSync(offset);
 
     if (encryptionKey != null) {
+      _ensureKeysDerived();
       final encryptedBuffer = Uint8List.fromList(combinedBuffer);
+      final ivs = <Uint8List>[];
+      final companionTags =
+          (authEnvelopeMode == AuthEnvelopeMode.companion && authKey != null)
+              ? <Uint8List>[]
+              : null;
       for (int i = 0; i < pageCount; i++) {
         final curPageId = startPageId + i;
+        final iv = CryptoSecurity.generateIv(16);
+        ivs.add(iv);
         if (authEnvelopeMode == AuthEnvelopeMode.inPage) {
           final payload = Uint8List.view(
             encryptedBuffer.buffer,
             encryptedBuffer.offsetInBytes + i * pageSize,
             4064,
           );
-          _cryptPage(curPageId, payload);
+          _fileAesCtr!.cryptWithIv(iv, payload);
           if (authKey != null) {
-            final tag =
-                CryptoSecurity.computePageHmac(authKey!, curPageId, payload);
+            final tag = CryptoSecurity.computePageHmacWithIv(
+                _fileAuthKey!, curPageId, iv, payload);
             encryptedBuffer.setRange(
               i * pageSize + 4064,
               (i + 1) * pageSize,
@@ -393,19 +654,21 @@ class Pager {
             encryptedBuffer.offsetInBytes + i * pageSize,
             pageSize,
           );
-          _cryptPage(curPageId, pageView);
-          if (authKey != null) {
-            final tag =
-                CryptoSecurity.computePageHmac(authKey!, curPageId, pageView);
-            _ensureAuthFileOpenSync();
-            if (_authFile != null) {
-              _authFile!.setPositionSync(curPageId * 32);
-              _authFile!.writeFromSync(tag);
-            }
+          _fileAesCtr!.cryptWithIv(iv, pageView);
+          if (companionTags != null) {
+            companionTags.add(
+              CryptoSecurity.computePageHmacWithIv(
+                  _fileAuthKey!, curPageId, iv, pageView),
+            );
           }
         }
       }
-      _file!.writeFromSync(encryptedBuffer);
+      _writeEncryptedBatchCrashSafeSync(
+        startPageId,
+        encryptedBuffer,
+        ivs,
+        companionTags,
+      );
     } else {
       _file!.writeFromSync(combinedBuffer);
     }
@@ -415,6 +678,7 @@ class Pager {
     if (_isMemoryMode) return;
     _file?.flushSync();
     _authFile?.flushSync();
+    _ivFile?.flushSync();
   }
 
   void closeSync({bool flush = true}) {
@@ -422,6 +686,7 @@ class Pager {
     if (_isMemoryMode) {
       _memoryPages.clear();
       _memoryAuthTags.clear();
+      _memoryIvs.clear();
       _virtualPageCount = -1;
       return;
     }
@@ -442,6 +707,15 @@ class Pager {
         _authFile!.closeSync();
       } catch (_) {}
       _authFile = null;
+    }
+    if (_ivFile != null) {
+      try {
+        if (flush) {
+          _ivFile!.flushSync();
+        }
+        _ivFile!.closeSync();
+      } catch (_) {}
+      _ivFile = null;
     }
     _virtualPageCount = -1;
   }
@@ -521,6 +795,9 @@ class PageCache {
           ? (pageSize - 32)
           : pageSize;
 
+  Uint8List? _walEncKey;
+  AesCtr? _walAesCtr;
+
   void setCryptoKeys(
     Uint8List encKey,
     Uint8List macKey, {
@@ -529,14 +806,22 @@ class PageCache {
     encryptionKey = encKey;
     authKey = macKey;
     authEnvelopeMode = mode;
+    _walAesCtr?.wipe();
+    if (_walEncKey != null) CryptoSecurity.wipe(_walEncKey!);
+    _walEncKey = CryptoSecurity.deriveSubkey(encKey, 'wal_enc');
+    _walAesCtr = AesCtr(_walEncKey!);
     for (final pager in _pagers.values) {
-      pager.encryptionKey = encKey;
-      pager.authKey = macKey;
-      pager.authEnvelopeMode = mode;
+      pager.setKeys(encKey, macKey, mode);
     }
   }
 
   void wipeCryptoKeys() {
+    _walAesCtr?.wipe();
+    _walAesCtr = null;
+    if (_walEncKey != null) {
+      CryptoSecurity.wipe(_walEncKey!);
+      _walEncKey = null;
+    }
     if (encryptionKey != null) {
       CryptoSecurity.wipe(encryptionKey!);
       encryptionKey = null;
@@ -546,8 +831,7 @@ class PageCache {
       authKey = null;
     }
     for (final pager in _pagers.values) {
-      pager.encryptionKey = null;
-      pager.authKey = null;
+      pager.wipeKeys();
     }
   }
 
@@ -570,6 +854,17 @@ class PageCache {
     final ctx = SessionTxContext();
     _allContexts.add(ctx);
     return ctx;
+  }
+
+  void removeSessionContext(SessionTxContext ctx) {
+    _allContexts.remove(ctx);
+    try {
+      ctx.walFile?.closeSync();
+    } catch (_) {}
+    ctx.walFile = null;
+    if (identical(activeDirectContext, ctx)) {
+      activeDirectContext = null;
+    }
   }
 
   SessionTxContext? activeDirectContext;
@@ -674,8 +969,58 @@ class PageCache {
 
   void _cryptPageData(int pageId, Uint8List data) {
     if (encryptionKey == null) return;
-    final aesCtr = AesCtr(encryptionKey!);
-    aesCtr.cryptPage(pageId, data);
+    if (_walAesCtr == null) {
+      _walEncKey = CryptoSecurity.deriveSubkey(encryptionKey!, 'wal_enc');
+      _walAesCtr = AesCtr(_walEncKey!);
+    }
+    _walAesCtr!.cryptPage(pageId, data);
+  }
+
+  void _cryptPageDataWithIv(Uint8List iv, Uint8List data) {
+    if (encryptionKey == null) return;
+    if (_walAesCtr == null) {
+      _walEncKey = CryptoSecurity.deriveSubkey(encryptionKey!, 'wal_enc');
+      _walAesCtr = AesCtr(_walEncKey!);
+    }
+    _walAesCtr!.cryptWithIv(iv, data);
+  }
+
+  void _appendEncryptedWalRecordSync(
+    int type, {
+    required String filePath,
+    required int pageId,
+    Uint8List? ivBefore,
+    Uint8List? before,
+    required Uint8List ivAfter,
+    required Uint8List after,
+  }) {
+    _ensureWalOpenSync();
+    if (_walFile == null) return;
+    final builder = BytesBuilder();
+    builder.addByte(type);
+    final pathBytes = _encodedPathsCache.putIfAbsent(
+      filePath,
+      () => Uint8List.fromList(utf8.encode(filePath)),
+    );
+    final header = ByteData(8)
+      ..setUint32(0, pathBytes.length, Endian.big)
+      ..setUint32(4, pageId, Endian.big);
+    builder.add(header.buffer.asUint8List());
+    builder.add(pathBytes);
+    if (type == 6) {
+      builder.add(ivBefore!);
+      builder.add(before!);
+    }
+    builder.add(ivAfter);
+    builder.add(after);
+    final crcInput = BytesBuilder(copy: false);
+    if (type == 6) crcInput.add(ivBefore!);
+    crcInput.add(ivAfter);
+    crcInput.add(after);
+    final crc = Crc32.compute(crcInput.takeBytes());
+    final crcBytes = ByteData(4)..setUint32(0, crc, Endian.big);
+    builder.add(crcBytes.buffer.asUint8List());
+    _walFile!.writeFromSync(builder.takeBytes());
   }
 
   void _ensureWalOpenSync() {
@@ -757,8 +1102,21 @@ class PageCache {
     if (encryptionKey != null) {
       encBefore = Uint8List.fromList(beforeData);
       encAfter = Uint8List.fromList(afterData);
-      _cryptPageData(key.pageId, encBefore);
-      _cryptPageData(key.pageId, encAfter);
+      final ivBefore = CryptoSecurity.generateIv(16);
+      final ivAfter = CryptoSecurity.generateIv(16);
+      _cryptPageDataWithIv(ivBefore, encBefore);
+      _cryptPageDataWithIv(ivAfter, encAfter);
+      _appendEncryptedWalRecordSync(
+        6,
+        filePath: key.filePath,
+        pageId: key.pageId,
+        ivBefore: ivBefore,
+        before: encBefore,
+        ivAfter: ivAfter,
+        after: encAfter,
+      );
+      state.loggedPages.add(key);
+      return;
     } else {
       encBefore = beforeData;
       encAfter = afterData;
@@ -812,19 +1170,21 @@ class PageCache {
             }
             final jsonBytes = bytes.sublist(offset, offset + jsonLen);
             offset += jsonLen;
-            if (offset + 4 <= bytes.length) {
-              final expectedCrc = ByteData.sublistView(
-                bytes,
-                offset,
-                offset + 4,
-              ).getUint32(0, Endian.big);
-              final actualCrc = Crc32.compute(jsonBytes);
-              if (expectedCrc != actualCrc) {
-                hasCorruptedRecords = true;
-                if (currentTx != null) currentTx.isCorrupted = true;
-              }
-              offset += 4;
+            if (offset + 4 > bytes.length) {
+              hasCorruptedRecords = true;
+              break;
             }
+            final expectedCrc = ByteData.sublistView(
+              bytes,
+              offset,
+              offset + 4,
+            ).getUint32(0, Endian.big);
+            final actualCrc = Crc32.compute(jsonBytes);
+            if (expectedCrc != actualCrc) {
+              hasCorruptedRecords = true;
+              break;
+            }
+            offset += 4;
             final catalogBackupJson = utf8.decode(jsonBytes);
             currentTx = _RecoverTx(catalogBackupJson: catalogBackupJson);
             txList.add(currentTx);
@@ -860,19 +1220,22 @@ class PageCache {
             final afterBytes = bytes.sublist(offset, offset + pageSize);
             offset += pageSize;
 
-            if (offset + 4 <= bytes.length) {
-              final expectedCrc = ByteData.sublistView(
-                bytes,
-                offset,
-                offset + 4,
-              ).getUint32(0, Endian.big);
-              final actualCrc = Crc32.compute(afterBytes);
-              if (expectedCrc != actualCrc) {
-                hasCorruptedRecords = true;
-                if (currentTx != null) currentTx.isCorrupted = true;
-              }
-              offset += 4;
+            if (offset + 4 > bytes.length) {
+              hasCorruptedRecords = true;
+              if (currentTx != null) currentTx.isCorrupted = true;
+              break;
             }
+            final expectedCrc = ByteData.sublistView(
+              bytes,
+              offset,
+              offset + 4,
+            ).getUint32(0, Endian.big);
+            final actualCrc = Crc32.compute(afterBytes);
+            if (expectedCrc != actualCrc) {
+              hasCorruptedRecords = true;
+              if (currentTx != null) currentTx.isCorrupted = true;
+            }
+            offset += 4;
 
             // Decrypt if encryption key is present
             if (encryptionKey != null) {
@@ -880,8 +1243,10 @@ class PageCache {
               _cryptPageData(pageId, afterBytes);
             }
 
-            currentTx ??= _RecoverTx();
-            if (txList.isEmpty) txList.add(currentTx);
+            if (currentTx == null) {
+              currentTx = _RecoverTx();
+              txList.add(currentTx);
+            }
             currentTx.pageRecords.add(
               _WalPageRecord(filePath, pageId, beforeBytes, afterBytes),
             );
@@ -914,26 +1279,125 @@ class PageCache {
             final afterBytes = bytes.sublist(offset, offset + pageSize);
             offset += pageSize;
 
-            if (offset + 4 <= bytes.length) {
-              final expectedCrc = ByteData.sublistView(
-                bytes,
-                offset,
-                offset + 4,
-              ).getUint32(0, Endian.big);
-              final actualCrc = Crc32.compute(afterBytes);
-              if (expectedCrc != actualCrc) {
-                hasCorruptedRecords = true;
-                if (currentTx != null) currentTx.isCorrupted = true;
-              }
-              offset += 4;
+            if (offset + 4 > bytes.length) {
+              hasCorruptedRecords = true;
+              if (currentTx != null) currentTx.isCorrupted = true;
+              break;
             }
+            final expectedCrc = ByteData.sublistView(
+              bytes,
+              offset,
+              offset + 4,
+            ).getUint32(0, Endian.big);
+            final actualCrc = Crc32.compute(afterBytes);
+            if (expectedCrc != actualCrc) {
+              hasCorruptedRecords = true;
+              if (currentTx != null) currentTx.isCorrupted = true;
+            }
+            offset += 4;
 
             if (encryptionKey != null) {
               _cryptPageData(pageId, afterBytes);
             }
 
-            currentTx ??= _RecoverTx();
-            if (txList.isEmpty) txList.add(currentTx);
+            if (currentTx == null) {
+              currentTx = _RecoverTx();
+              txList.add(currentTx);
+            }
+            currentTx.pageRecords.add(
+              _WalPageRecord(filePath, pageId, Uint8List(0), afterBytes),
+            );
+          } else if (type == 6) {
+            // ENCRYPTED_PAGE_RECORD (per-write 16B IVs for before & after images)
+            if (offset + 8 > bytes.length) {
+              hasCorruptedRecords = true;
+              break;
+            }
+            final pathLen = ByteData.sublistView(bytes, offset, offset + 4)
+                .getUint32(0, Endian.big);
+            offset += 4;
+            final pageId = ByteData.sublistView(bytes, offset, offset + 4)
+                .getUint32(0, Endian.big);
+            offset += 4;
+            if (pathLen < 0 ||
+                offset + pathLen + (pageSize + 16) * 2 + 4 > bytes.length) {
+              hasCorruptedRecords = true;
+              break;
+            }
+            final filePath =
+                utf8.decode(bytes.sublist(offset, offset + pathLen));
+            offset += pathLen;
+            final ivBefore = bytes.sublist(offset, offset + 16);
+            offset += 16;
+            final beforeBytes = bytes.sublist(offset, offset + pageSize);
+            offset += pageSize;
+            final ivAfter = bytes.sublist(offset, offset + 16);
+            offset += 16;
+            final afterBytes = bytes.sublist(offset, offset + pageSize);
+            offset += pageSize;
+            final expectedCrc = ByteData.sublistView(bytes, offset, offset + 4)
+                .getUint32(0, Endian.big);
+            offset += 4;
+            final crcBuf = BytesBuilder(copy: false)
+              ..add(ivBefore)
+              ..add(ivAfter)
+              ..add(afterBytes);
+            if (expectedCrc != Crc32.compute(crcBuf.takeBytes())) {
+              hasCorruptedRecords = true;
+              if (currentTx != null) currentTx.isCorrupted = true;
+            }
+            if (encryptionKey != null) {
+              _cryptPageDataWithIv(ivBefore, beforeBytes);
+              _cryptPageDataWithIv(ivAfter, afterBytes);
+            }
+            if (currentTx == null) {
+              currentTx = _RecoverTx();
+              txList.add(currentTx);
+            }
+            currentTx.pageRecords.add(
+              _WalPageRecord(filePath, pageId, beforeBytes, afterBytes),
+            );
+          } else if (type == 7) {
+            // ENCRYPTED_REDO_PAGE_RECORD (per-write 16B IV for after image)
+            if (offset + 8 > bytes.length) {
+              hasCorruptedRecords = true;
+              break;
+            }
+            final pathLen = ByteData.sublistView(bytes, offset, offset + 4)
+                .getUint32(0, Endian.big);
+            offset += 4;
+            final pageId = ByteData.sublistView(bytes, offset, offset + 4)
+                .getUint32(0, Endian.big);
+            offset += 4;
+            if (pathLen < 0 ||
+                offset + pathLen + 16 + pageSize + 4 > bytes.length) {
+              hasCorruptedRecords = true;
+              break;
+            }
+            final filePath =
+                utf8.decode(bytes.sublist(offset, offset + pathLen));
+            offset += pathLen;
+            final ivAfter = bytes.sublist(offset, offset + 16);
+            offset += 16;
+            final afterBytes = bytes.sublist(offset, offset + pageSize);
+            offset += pageSize;
+            final expectedCrc = ByteData.sublistView(bytes, offset, offset + 4)
+                .getUint32(0, Endian.big);
+            offset += 4;
+            final crcBuf = BytesBuilder(copy: false)
+              ..add(ivAfter)
+              ..add(afterBytes);
+            if (expectedCrc != Crc32.compute(crcBuf.takeBytes())) {
+              hasCorruptedRecords = true;
+              if (currentTx != null) currentTx.isCorrupted = true;
+            }
+            if (encryptionKey != null) {
+              _cryptPageDataWithIv(ivAfter, afterBytes);
+            }
+            if (currentTx == null) {
+              currentTx = _RecoverTx();
+              txList.add(currentTx);
+            }
             currentTx.pageRecords.add(
               _WalPageRecord(filePath, pageId, Uint8List(0), afterBytes),
             );
@@ -941,6 +1405,7 @@ class PageCache {
             // COMMIT_TX
             if (currentTx != null) {
               currentTx.isCommitted = true;
+              currentTx = null;
             }
           }
         }
@@ -1003,6 +1468,12 @@ class PageCache {
     _txState = TransactionState()..catalogBackup = catalogBackup;
   }
 
+  /// Starts a lightweight WAL-only transaction for single-statement auto-commit DML
+  /// without deep-cloning the catalog JSON.
+  void startDmlAutoCommitWal() {
+    _txState = TransactionState();
+  }
+
   void commitTransaction() {
     if (currentMvccTx != null) {
       mvccTxManager.commitTransaction(currentMvccTx!.txId);
@@ -1032,28 +1503,40 @@ class PageCache {
             final page = _cache[key];
             if (page != null && page.isDirty && !_txState!.loggedPages.contains(key)) {
               final afterData = page.data;
-              final Uint8List encAfter;
-              if (encryptionKey != null) {
-                encAfter = Uint8List.fromList(afterData);
-                _cryptPageData(key.pageId, encAfter);
-              } else {
-                encAfter = afterData;
-              }
-
               final pathBytes = _encodedPathsCache.putIfAbsent(
                 key.filePath,
                 () => Uint8List.fromList(utf8.encode(key.filePath)),
               );
-              walBuilder.addByte(4); // REDO_PAGE_RECORD
-              final header = ByteData(8)
-                ..setUint32(0, pathBytes.length, Endian.big)
-                ..setUint32(4, key.pageId, Endian.big);
-              walBuilder.add(header.buffer.asUint8List());
-              walBuilder.add(pathBytes);
-              walBuilder.add(encAfter);
-              final crc = Crc32.compute(encAfter);
-              final crcBytes = ByteData(4)..setUint32(0, crc, Endian.big);
-              walBuilder.add(crcBytes.buffer.asUint8List());
+              if (encryptionKey != null) {
+                final ivAfter = CryptoSecurity.generateIv(16);
+                final encAfter = Uint8List.fromList(afterData);
+                _cryptPageDataWithIv(ivAfter, encAfter);
+                walBuilder.addByte(7); // ENCRYPTED_REDO_PAGE_RECORD
+                final header = ByteData(8)
+                  ..setUint32(0, pathBytes.length, Endian.big)
+                  ..setUint32(4, key.pageId, Endian.big);
+                walBuilder.add(header.buffer.asUint8List());
+                walBuilder.add(pathBytes);
+                walBuilder.add(ivAfter);
+                walBuilder.add(encAfter);
+                final crcBuf = BytesBuilder(copy: false)
+                  ..add(ivAfter)
+                  ..add(encAfter);
+                final crc = Crc32.compute(crcBuf.takeBytes());
+                final crcBytes = ByteData(4)..setUint32(0, crc, Endian.big);
+                walBuilder.add(crcBytes.buffer.asUint8List());
+              } else {
+                walBuilder.addByte(4); // REDO_PAGE_RECORD
+                final header = ByteData(8)
+                  ..setUint32(0, pathBytes.length, Endian.big)
+                  ..setUint32(4, key.pageId, Endian.big);
+                walBuilder.add(header.buffer.asUint8List());
+                walBuilder.add(pathBytes);
+                walBuilder.add(afterData);
+                final crc = Crc32.compute(afterData);
+                final crcBytes = ByteData(4)..setUint32(0, crc, Endian.big);
+                walBuilder.add(crcBytes.buffer.asUint8List());
+              }
               _txState!.loggedPages.add(key);
             }
           }
@@ -1061,6 +1544,7 @@ class PageCache {
           _ensureWalOpenSync();
           if (_walFile != null) {
             _walFile!.writeFromSync(walBuilder.takeBytes());
+            _walFile!.flushSync();
           }
         }
       }
@@ -1278,7 +1762,17 @@ class PageCache {
     }
   }
 
+  final Map<String, int> _columnRowCounts = {};
+
+  int? getCachedColumnRowCount(String colFilePath) =>
+      _columnRowCounts[colFilePath];
+
+  void setCachedColumnRowCount(String colFilePath, int count) {
+    _columnRowCounts[colFilePath] = count;
+  }
+
   void clearCachedPagesForFile(String filePath) {
+    _columnRowCounts.remove(filePath);
     final pager = _pagers[filePath];
     if (pager != null) {
       evictPagerPages(pager);
@@ -1487,9 +1981,11 @@ class PageCache {
       filePath,
       () => Pager(filePath, pageSize: pageSize),
     );
-    pager.encryptionKey = encryptionKey;
-    pager.authKey = authKey;
-    pager.authEnvelopeMode = authEnvelopeMode;
+    if (encryptionKey != null) {
+      pager.setKeys(encryptionKey!, authKey ?? encryptionKey!, authEnvelopeMode);
+    } else {
+      pager.authEnvelopeMode = authEnvelopeMode;
+    }
     return pager;
   }
 

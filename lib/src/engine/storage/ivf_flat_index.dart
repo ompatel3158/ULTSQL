@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
+import 'package:ultsql/src/engine/cache/crypto_security.dart';
 import 'package:ultsql/src/engine/executor/value.dart';
 
 extension DbVectorDimensions on DbVector {
@@ -54,21 +56,42 @@ class IvfFlatIndex {
     return null;
   }
 
+  final Uint8List? encryptionKey;
+  final Uint8List? authKey;
+
   IvfFlatIndex({
     required this.indexPath,
     this.numCentroids = 10,
     this.nprobe = 3,
     this.autoSave = true,
     this.metric = 'euclidean',
+    this.encryptionKey,
+    this.authKey,
   });
 
   void initSync() {
     if (indexPath.startsWith(':memory:') || identical(0, 0.0)) return;
     final file = File(indexPath);
     if (file.existsSync()) {
+      final rawBytes = file.readAsBytesSync();
+      dynamic data;
+      if (encryptionKey != null && authKey != null) {
+        final plain = CryptoSecurity.decryptEnvelopeBytes(
+          rawBytes,
+          encryptionKey!,
+          authKey!,
+          'aux:ivf_flat',
+          filePath: indexPath,
+        );
+        data = json.decode(utf8.decode(plain));
+      } else {
+        try {
+          data = json.decode(utf8.decode(rawBytes));
+        } catch (_) {
+          return;
+        }
+      }
       try {
-        final content = file.readAsStringSync();
-        final data = json.decode(content);
 
         if (data['metric'] != null) metric = data['metric'];
         if (data['numCentroids'] != null) numCentroids = data['numCentroids'];
@@ -199,7 +222,19 @@ class IvfFlatIndex {
       ),
       'tempNodes': _tempNodes.map((n) => n.toJson()).toList(),
     };
-    file.writeAsStringSync(json.encode(data));
+    final jsonBytes = Uint8List.fromList(utf8.encode(json.encode(data)));
+    if (encryptionKey != null && authKey != null) {
+      file.writeAsBytesSync(
+        CryptoSecurity.encryptEnvelopeBytes(
+          jsonBytes,
+          encryptionKey!,
+          authKey!,
+          'aux:ivf_flat',
+        ),
+      );
+    } else {
+      file.writeAsBytesSync(jsonBytes);
+    }
   }
 
   double _calculateDistance(DbVector a, DbVector b) {

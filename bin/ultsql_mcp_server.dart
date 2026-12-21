@@ -6,9 +6,23 @@ import 'package:ultsql/ultsql.dart';
 /// Active databases cache by directory/path
 final Map<String, Database> _databases = {};
 final Map<String, Interpreter> _interpreters = {};
+String? _allowedDbRoot;
+final RegExp _safeIdentRegex = RegExp(r'^[a-zA-Z_][a-zA-Z0-9_]*$');
+const Set<String> _allowedMetrics = {'cosine', 'l2', 'dot', 'euclidean'};
 
 Future<Database> _getDatabase(String? path, {String? passphrase}) async {
   final target = (path == null || path.trim().isEmpty) ? ':memory:' : path.trim();
+  if (target != ':memory:' && _allowedDbRoot != null) {
+    final rootCanon = Directory(_allowedDbRoot!).absolute.resolveSymbolicLinksSync();
+    final targetParent = Directory(target).parent.existsSync()
+        ? Directory(target).parent.resolveSymbolicLinksSync()
+        : Directory(target).absolute.parent.path;
+    final normRoot = rootCanon.toLowerCase().replaceAll('\\', '/');
+    final normTarget = '$targetParent/${Directory(target).uri.pathSegments.where((s) => s.isNotEmpty).last}'.toLowerCase().replaceAll('\\', '/');
+    if (normTarget != normRoot && !normTarget.startsWith('$normRoot/')) {
+      throw ArgumentError('Database path "$target" is outside allowed --db-root "$_allowedDbRoot".');
+    }
+  }
   if (_databases.containsKey(target)) {
     return _databases[target]!;
   }
@@ -40,20 +54,33 @@ dynamic _dbValueToPrimitive(DbValue v) {
 }
 
 Future<void> main(List<String> args) async {
+  for (int i = 0; i < args.length; i++) {
+    if (args[i] == '--db-root' && i + 1 < args.length) {
+      _allowedDbRoot = args[i + 1];
+      i++;
+    } else if (args[i].startsWith('--db-root=')) {
+      _allowedDbRoot = args[i].substring('--db-root='.length);
+    }
+  }
+
   // Ensure stderr is used for any internal logs so stdout remains clean JSON-RPC
   stderr.writeln('🚀 Starting UltSQL Model Context Protocol (MCP) Server v$ultSqlVersion...');
 
   // Handle graceful shutdown
-  void cleanup() async {
+  Future<void> cleanup() async {
     for (final db in _databases.values) {
       try {
         await db.close();
       } catch (_) {}
     }
+    _databases.clear();
+    _interpreters.clear();
   }
 
-  ProcessSignal.sigint.watch().listen((_) async {
-    cleanup();
+  late final StreamSubscription<ProcessSignal> sigintSub;
+  sigintSub = ProcessSignal.sigint.watch().listen((_) async {
+    await cleanup();
+    await sigintSub.cancel();
     exit(0);
   });
 
@@ -75,7 +102,11 @@ Future<void> main(List<String> args) async {
     }
   }
 
-  cleanup();
+  await cleanup();
+  await sigintSub.cancel();
+  await stdout.flush();
+  await stderr.flush();
+  exit(0);
 }
 
 Future<void> _handleRpcMessage(Map<String, dynamic> msg) async {
@@ -584,13 +615,42 @@ Future<Map<String, dynamic>> _kvGet(Database db, String key) async {
 
 Future<Map<String, dynamic>> _vectorSearch(Database db, String target, String table, String vecCol,
     List<double> queryVec, String metric, int limit, String? whereClause) async {
+  if (!_safeIdentRegex.hasMatch(table)) {
+    throw ArgumentError('Invalid table identifier: "$table".');
+  }
+  if (!_safeIdentRegex.hasMatch(vecCol)) {
+    throw ArgumentError('Invalid vector column identifier: "$vecCol".');
+  }
+  final normalizedMetric = metric.toLowerCase();
+  if (!_allowedMetrics.contains(normalizedMetric)) {
+    throw ArgumentError('Invalid distance metric: "$metric".');
+  }
+  if (limit <= 0) {
+    throw ArgumentError('Limit must be positive.');
+  }
   final schema = db.catalog.getTableSchema(table);
   final cols = schema?.columnNames ?? [];
   final selectCols = cols.isNotEmpty ? '${cols.join(", ")}, ' : '';
   final vecLiteral = jsonEncode(queryVec);
-  final where = (whereClause != null && whereClause.trim().isNotEmpty) ? 'WHERE $whereClause' : '';
+  String where = '';
+  if (whereClause != null && whereClause.trim().isNotEmpty) {
+    final trimmed = whereClause.trim();
+    // Strip single-quoted string literals before checking for disallowed SQL tokens
+    final stripped = trimmed.replaceAll(RegExp(r"'(?:''|[^'])*'"), "''");
+    if (stripped.contains(';') ||
+        stripped.contains('--') ||
+        stripped.contains('/*') ||
+        stripped.contains('*/') ||
+        RegExp(
+          r'\b(drop|delete|insert|update|alter|create|truncate|grant|revoke|set|pragma|call|attach|detach|exec|execute|copy)\b',
+          caseSensitive: false,
+        ).hasMatch(stripped)) {
+      throw ArgumentError('Unsafe SQL token rejected in whereClause.');
+    }
+    where = 'WHERE $trimmed';
+  }
   final sql = '''
-SELECT $selectCols vector_distance($vecCol, '$vecLiteral', '$metric') AS distance
+SELECT $selectCols vector_distance($vecCol, '$vecLiteral', '$normalizedMetric') AS distance
 FROM $table
 $where
 ORDER BY distance ASC

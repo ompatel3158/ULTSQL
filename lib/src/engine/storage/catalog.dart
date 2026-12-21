@@ -1,9 +1,10 @@
 import '../cache/aes_crypt.dart';
 import '../cache/crypto_security.dart';
-import 'dart:typed_data';
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'dart:async';
+import 'package:crypto/crypto.dart';
 import '../parser/ast.dart';
 import '../parser/lexer.dart';
 import '../parser/parser.dart';
@@ -155,6 +156,7 @@ class TableSchema {
 
   final List<bool> columnPrimaryKey;
   final List<bool> columnUnique;
+  final List<bool> columnNotNull;
   final List<String?> columnReferencesTable;
   final List<String?> columnReferencesColumn;
   final List<bool> columnOnDeleteCascade;
@@ -185,6 +187,7 @@ class TableSchema {
     this.isColumnar = false,
     List<bool>? columnPrimaryKey,
     List<bool>? columnUnique,
+    List<bool>? columnNotNull,
     List<String?>? columnReferencesTable,
     List<String?>? columnReferencesColumn,
     List<bool>? columnOnDeleteCascade,
@@ -203,6 +206,7 @@ class TableSchema {
   }) : columnPrimaryKey =
            columnPrimaryKey ?? List.filled(columnNames.length, false),
        columnUnique = columnUnique ?? List.filled(columnNames.length, false),
+       columnNotNull = columnNotNull ?? List.filled(columnNames.length, false),
        columnReferencesTable =
            columnReferencesTable ?? List.filled(columnNames.length, null),
        columnReferencesColumn =
@@ -244,6 +248,7 @@ class TableSchema {
       isColumnar: isColumnar,
       columnPrimaryKey: [...columnPrimaryKey, col.isPrimaryKey],
       columnUnique: [...columnUnique, col.isUnique],
+      columnNotNull: [...columnNotNull, col.isNotNull],
       columnReferencesTable: [...columnReferencesTable, col.referencesTable],
       columnReferencesColumn: [...columnReferencesColumn, col.referencesColumn],
       columnOnDeleteCascade: [...columnOnDeleteCascade, col.onDeleteCascade],
@@ -263,6 +268,7 @@ class TableSchema {
     final newTypes = List<DataType>.from(columnTypes)..removeAt(idx);
     final newPrimaryKey = List<bool>.from(columnPrimaryKey)..removeAt(idx);
     final newUnique = List<bool>.from(columnUnique)..removeAt(idx);
+    final newNotNull = List<bool>.from(columnNotNull)..removeAt(idx);
     final newReferencesTable = List<String?>.from(columnReferencesTable)
       ..removeAt(idx);
     final newReferencesColumn = List<String?>.from(columnReferencesColumn)
@@ -273,6 +279,7 @@ class TableSchema {
       ..removeAt(idx);
     final newCheckExpressions = List<Expression?>.from(columnCheckExpressions)
       ..removeAt(idx);
+    final newMaskedWith = List<String?>.from(columnMaskedWith)..removeAt(idx);
 
     return TableSchema(
       name: name,
@@ -281,12 +288,14 @@ class TableSchema {
       isColumnar: isColumnar,
       columnPrimaryKey: newPrimaryKey,
       columnUnique: newUnique,
+      columnNotNull: newNotNull,
       columnReferencesTable: newReferencesTable,
       columnReferencesColumn: newReferencesColumn,
       columnOnDeleteCascade: newOnDeleteCascade,
       columnDefaultValues: newDefaultValues,
       columnCheckExpressions: newCheckExpressions,
       policies: policies,
+      columnMaskedWith: newMaskedWith,
     );
   }
 
@@ -304,6 +313,7 @@ class TableSchema {
       isColumnar: isColumnar,
       columnPrimaryKey: columnPrimaryKey,
       columnUnique: columnUnique,
+      columnNotNull: columnNotNull,
       columnReferencesTable: columnReferencesTable,
       columnReferencesColumn: columnReferencesColumn,
       columnOnDeleteCascade: columnOnDeleteCascade,
@@ -336,6 +346,7 @@ class TableSchema {
       isColumnar: isColumnar,
       columnPrimaryKey: columnPrimaryKey,
       columnUnique: columnUnique,
+      columnNotNull: columnNotNull,
       columnReferencesTable: columnReferencesTable,
       columnReferencesColumn: columnReferencesColumn,
       columnOnDeleteCascade: columnOnDeleteCascade,
@@ -364,6 +375,7 @@ class TableSchema {
     'foreignOptions': foreignOptions,
     'columnPrimaryKey': columnPrimaryKey,
     'columnUnique': columnUnique,
+    'columnNotNull': columnNotNull,
     'columnReferencesTable': columnReferencesTable,
     'columnReferencesColumn': columnReferencesColumn,
     'columnOnDeleteCascade': columnOnDeleteCascade,
@@ -374,6 +386,7 @@ class TableSchema {
         .map((e) => e != null ? exprToSqlString(e) : null)
         .toList(),
     'policies': policies.map((p) => p.toJson()).toList(),
+    'columnMaskedWith': columnMaskedWith,
     'partitionByColumn': partitionByColumn,
     'partitionOfParent': partitionOfParent,
     'partitionFromValue': partitionFromValue,
@@ -417,6 +430,9 @@ class TableSchema {
       columnUnique: json.containsKey('columnUnique')
           ? List<bool>.from(json['columnUnique'])
           : null,
+      columnNotNull: json.containsKey('columnNotNull')
+          ? List<bool>.from(json['columnNotNull'])
+          : null,
       columnReferencesTable: json.containsKey('columnReferencesTable')
           ? List<String?>.from(json['columnReferencesTable'])
           : null,
@@ -432,6 +448,9 @@ class TableSchema {
           ? (json['policies'] as List)
                 .map((p) => PolicySchema.fromJson(p))
                 .toList()
+          : null,
+      columnMaskedWith: json.containsKey('columnMaskedWith')
+          ? List<String?>.from(json['columnMaskedWith'])
           : null,
       isForeign: json['isForeign'] ?? false,
       foreignServer: json['foreignServer'],
@@ -523,8 +542,42 @@ class Catalog {
   final Map<String, ProcedureSchema> _procedures = {};
   final Map<String, FunctionSchema> _functions = {};
   final Map<String, TriggerSchema> _triggers = {};
+  final Map<String, String> _views = {};
+  final Map<String, String> _materializedViews = {};
+  bool readOnly = false;
 
   Catalog(this.basePath);
+
+  String? getViewSql(String name) => _views[name.toLowerCase()];
+  bool hasView(String name) => _views.containsKey(name.toLowerCase());
+  void addView(String name, String selectSql, {bool saveToFile = true}) {
+    _views[name.toLowerCase()] = selectSql;
+    if (saveToFile) save();
+  }
+  void removeView(String name, {bool saveToFile = true}) {
+    _views.remove(name.toLowerCase());
+    if (saveToFile) save();
+  }
+  Map<String, String> get views => Map.unmodifiable(_views);
+
+  String? getMaterializedViewSql(String name) =>
+      _materializedViews[name.toLowerCase()];
+  bool hasMaterializedView(String name) =>
+      _materializedViews.containsKey(name.toLowerCase());
+  void addMaterializedView(
+    String name,
+    String selectSql, {
+    bool saveToFile = true,
+  }) {
+    _materializedViews[name.toLowerCase()] = selectSql;
+    if (saveToFile) save();
+  }
+  void removeMaterializedView(String name, {bool saveToFile = true}) {
+    _materializedViews.remove(name.toLowerCase());
+    if (saveToFile) save();
+  }
+  Map<String, String> get materializedViews =>
+      Map.unmodifiable(_materializedViews);
 
   ProcedureSchema? getProcedure(String name) => _procedures[name.toLowerCase()];
   bool hasProcedure(String name) => _procedures.containsKey(name.toLowerCase());
@@ -624,6 +677,8 @@ class Catalog {
       'procedures': Map<String, ProcedureSchema>.from(_procedures),
       'functions': Map<String, FunctionSchema>.from(_functions),
       'triggers': Map<String, TriggerSchema>.from(_triggers),
+      'views': Map<String, String>.from(_views),
+      'materializedViews': Map<String, String>.from(_materializedViews),
     };
   }
 
@@ -744,7 +799,80 @@ class Catalog {
 
   String get _catalogPath => '$basePath/catalog.db';
   Uint8List? encryptionKey;
+  Uint8List? authKey;
   DateTime? _lastDiskModified;
+
+  static const List<int> _catalogMagic = [0x55, 0x4C, 0x54, 0x43, 0x41, 0x54, 0x32, 0x00]; // 'ULTCAT2\0'
+
+  Uint8List _encryptCatalogBytes(Uint8List plaintext) {
+    final encKey = CryptoSecurity.deriveSubkey(encryptionKey!, 'catalog_enc');
+    final aes = AesCtr(encKey);
+    final macKey = CryptoSecurity.deriveSubkey(authKey ?? encryptionKey!, 'catalog_auth');
+    try {
+      final iv = CryptoSecurity.generateIv(16);
+      final ct = Uint8List.fromList(plaintext);
+      aes.cryptWithIv(iv, ct);
+      final macPayload = Uint8List(_catalogMagic.length + 16 + ct.length);
+      macPayload.setRange(0, _catalogMagic.length, _catalogMagic);
+      macPayload.setRange(_catalogMagic.length, _catalogMagic.length + 16, iv);
+      macPayload.setRange(_catalogMagic.length + 16, macPayload.length, ct);
+      final tag = Hmac(sha256, macKey).convert(macPayload).bytes;
+      final out = Uint8List(_catalogMagic.length + 16 + 32 + ct.length);
+      out.setRange(0, _catalogMagic.length, _catalogMagic);
+      out.setRange(_catalogMagic.length, _catalogMagic.length + 16, iv);
+      out.setRange(_catalogMagic.length + 16, _catalogMagic.length + 48, tag);
+      out.setRange(_catalogMagic.length + 48, out.length, ct);
+      return out;
+    } finally {
+      aes.wipe();
+      CryptoSecurity.wipe(encKey);
+      CryptoSecurity.wipe(macKey);
+    }
+  }
+
+  Uint8List _decryptCatalogBytes(Uint8List rawBytes) {
+    final headerLen = _catalogMagic.length + 16 + 32;
+    if (rawBytes.length >= headerLen) {
+      bool isV2 = true;
+      for (int i = 0; i < _catalogMagic.length; i++) {
+        if (rawBytes[i] != _catalogMagic[i]) {
+          isV2 = false;
+          break;
+        }
+      }
+      if (isV2) {
+        final iv = Uint8List.sublistView(rawBytes, _catalogMagic.length, _catalogMagic.length + 16);
+        final expectedTag = Uint8List.sublistView(rawBytes, _catalogMagic.length + 16, headerLen);
+        final ct = Uint8List.fromList(rawBytes.sublist(headerLen));
+        final macKey = CryptoSecurity.deriveSubkey(authKey ?? encryptionKey!, 'catalog_auth');
+        final encKey = CryptoSecurity.deriveSubkey(encryptionKey!, 'catalog_enc');
+        final aes = AesCtr(encKey);
+        try {
+          final macPayload = Uint8List(_catalogMagic.length + 16 + ct.length);
+          macPayload.setRange(0, _catalogMagic.length, _catalogMagic);
+          macPayload.setRange(_catalogMagic.length, _catalogMagic.length + 16, iv);
+          macPayload.setRange(_catalogMagic.length + 16, macPayload.length, ct);
+          final computedTag = Hmac(sha256, macKey).convert(macPayload).bytes;
+          if (!CryptoSecurity.constantTimeEquals(computedTag, expectedTag)) {
+            throw DatabaseIntegrityException(
+              'Catalog HMAC verification failed: catalog.db may have been tampered with.',
+              filePath: _catalogPath,
+            );
+          }
+          aes.cryptWithIv(iv, ct);
+          return ct;
+        } finally {
+          aes.wipe();
+          CryptoSecurity.wipe(encKey);
+          CryptoSecurity.wipe(macKey);
+        }
+      }
+    }
+    throw DatabaseIntegrityException(
+      'Catalog authentication envelope missing or invalid.',
+      filePath: _catalogPath,
+    );
+  }
 
   void _reloadIfDiskModifiedSync({bool merge = false}) {
     if (basePath == ':memory:' || basePath.startsWith(':memory:') || identical(0, 0.0)) return;
@@ -758,9 +886,7 @@ class Catalog {
         if (rawBytes.isEmpty) return;
         Uint8List contentBytes = rawBytes;
         if (encryptionKey != null) {
-          contentBytes = Uint8List.fromList(rawBytes);
-          final aes = AesCtr(encryptionKey!);
-          aes.cryptPage(0, contentBytes);
+          contentBytes = _decryptCatalogBytes(rawBytes);
         }
         final content = utf8.decode(contentBytes);
         final Map<String, dynamic> jsonMap = json.decode(content);
@@ -898,9 +1024,7 @@ class Catalog {
       if (rawBytes.isEmpty) return;
       Uint8List contentBytes = rawBytes;
       if (encryptionKey != null) {
-        contentBytes = Uint8List.fromList(rawBytes);
-        final aes = AesCtr(encryptionKey!);
-        aes.cryptPage(0, contentBytes);
+        contentBytes = _decryptCatalogBytes(rawBytes);
       }
       final content = utf8.decode(contentBytes);
       final Map<String, dynamic> jsonMap = json.decode(content);
@@ -972,6 +1096,20 @@ class Catalog {
           _triggers[key.toLowerCase()] = TriggerSchema.fromJson(val);
         });
       }
+      _views.clear();
+      if (jsonMap.containsKey('views')) {
+        final viewsMap = jsonMap['views'] as Map<String, dynamic>;
+        viewsMap.forEach((key, val) {
+          _views[key.toLowerCase()] = val.toString();
+        });
+      }
+      _materializedViews.clear();
+      if (jsonMap.containsKey('materializedViews')) {
+        final mvsMap = jsonMap['materializedViews'] as Map<String, dynamic>;
+        mvsMap.forEach((key, val) {
+          _materializedViews[key.toLowerCase()] = val.toString();
+        });
+      }
     } catch (e) {
       if (e is DatabaseIntegrityException) rethrow;
       throw DatabaseIntegrityException('Corrupted catalog metadata: $e');
@@ -1025,6 +1163,8 @@ class Catalog {
       'procedures': proceduresMap,
       'functions': functionsMap,
       'triggers': triggersMap,
+      'views': _views,
+      'materializedViews': _materializedViews,
     };
   }
 
@@ -1033,6 +1173,7 @@ class Catalog {
     _saveTimer = null;
     _hasUnsavedChanges = false;
     _dirtyCatalogsByPath.remove(_catalogPath);
+    if (readOnly) return;
     if (basePath == ':memory:' ||
         basePath.startsWith(':memory:') ||
         identical(0, 0.0)) return;
@@ -1046,9 +1187,7 @@ class Catalog {
       final content = json.encode(outputMap);
       Uint8List bytes = utf8.encode(content);
       if (encryptionKey != null) {
-        bytes = Uint8List.fromList(bytes);
-        final aes = AesCtr(encryptionKey!);
-        aes.cryptPage(0, bytes);
+        bytes = _encryptCatalogBytes(bytes);
       }
       final tmpFile = File('$_catalogPath.tmp');
       tmpFile.writeAsBytesSync(bytes, flush: true);

@@ -78,12 +78,22 @@ class WalRecoveryEngine {
           if (offset + jsonLen > bytes.length) break;
           final jsonBytes = bytes.sublist(offset, offset + jsonLen);
           offset += jsonLen;
+          if (offset + 4 > bytes.length) break;
+          final storedCrc = ByteData.sublistView(bytes, offset, offset + 4)
+              .getUint32(0, Endian.big);
+          final computedCrc = Crc32.compute(jsonBytes);
+          if (storedCrc != computedCrc) {
+            throw FormatException(
+              'WAL START_TX checksum mismatch (stored=$storedCrc, computed=$computedCrc)',
+            );
+          }
+          offset += 4;
           lastCatalogBackup = utf8.decode(jsonBytes);
           currentTxRecords.clear();
           txCommitted = false;
           totalRecords++;
         } else if (type == 2) {
-          // PAGE_RECORD
+          // PAGE_RECORD (undo/redo)
           if (offset + 8 > bytes.length) break;
           final pathLen = ByteData.sublistView(
             bytes,
@@ -102,7 +112,7 @@ class WalRecoveryEngine {
           offset += pathLen;
 
           final pageSize = pageCache.pageSize;
-          if (offset + (pageSize * 2) > bytes.length) break;
+          if (offset + (pageSize * 2) + 4 > bytes.length) break;
 
           final beforeData = Uint8List.fromList(
             bytes.sublist(offset, offset + pageSize),
@@ -113,13 +123,65 @@ class WalRecoveryEngine {
           );
           offset += pageSize;
 
+          final storedCrc = ByteData.sublistView(bytes, offset, offset + 4)
+              .getUint32(0, Endian.big);
+          offset += 4;
           final checksum = Crc32.compute(afterData);
+          if (storedCrc != checksum) {
+            throw FormatException(
+              'WAL PAGE_RECORD checksum mismatch on $filePath page $pageId',
+            );
+          }
           currentTxRecords.add(
             WalRecord(
               type: type,
               filePath: filePath,
               pageId: pageId,
               beforeData: beforeData,
+              afterData: afterData,
+              checksum: checksum,
+            ),
+          );
+          totalRecords++;
+        } else if (type == 4) {
+          // REDO_PAGE_RECORD (written by PageCache.commitTransaction)
+          if (offset + 8 > bytes.length) break;
+          final pathLen = ByteData.sublistView(
+            bytes,
+            offset,
+            offset + 4,
+          ).getUint32(0, Endian.big);
+          final pageId = ByteData.sublistView(
+            bytes,
+            offset + 4,
+            offset + 8,
+          ).getUint32(0, Endian.big);
+          offset += 8;
+
+          if (offset + pathLen > bytes.length) break;
+          final filePath = utf8.decode(bytes.sublist(offset, offset + pathLen));
+          offset += pathLen;
+
+          final pageSize = pageCache.pageSize;
+          if (offset + pageSize + 4 > bytes.length) break;
+          final afterData = Uint8List.fromList(
+            bytes.sublist(offset, offset + pageSize),
+          );
+          offset += pageSize;
+          final storedCrc = ByteData.sublistView(bytes, offset, offset + 4)
+              .getUint32(0, Endian.big);
+          offset += 4;
+          final checksum = Crc32.compute(afterData);
+          if (storedCrc != checksum) {
+            throw FormatException(
+              'WAL REDO_PAGE_RECORD checksum mismatch on $filePath page $pageId',
+            );
+          }
+          currentTxRecords.add(
+            WalRecord(
+              type: type,
+              filePath: filePath,
+              pageId: pageId,
               afterData: afterData,
               checksum: checksum,
             ),
@@ -134,6 +196,11 @@ class WalRecoveryEngine {
           currentTxRecords.clear();
           txCommitted = true;
           totalRecords++;
+        } else if (type == 6 || type == 7) {
+          // Encrypted WAL frames (with per-write 16B IVs); replayed by PageCache.recoverSync
+          break;
+        } else {
+          break;
         }
       }
     } catch (e) {

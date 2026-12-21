@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import '../cache/crypto_security.dart';
 import '../executor/interpreter.dart';
 import '../../version.dart';
 
@@ -9,26 +11,47 @@ class RestServer {
   final Database db;
   final String host;
   final int port;
+  final String? authToken;
+  final List<String> allowedOrigins;
+  final SecurityContext? securityContext;
+  final int maxBodyBytes;
   HttpServer? _server;
-  late Interpreter _interpreter;
 
-  RestServer(this.db, {this.host = '127.0.0.1', this.port = 8080}) {
-    _interpreter = Interpreter(db);
-  }
+  static final RegExp _safeIdentRegex = RegExp(r'^[a-zA-Z_][a-zA-Z0-9_]*$');
+
+  RestServer(
+    this.db, {
+    this.host = '127.0.0.1',
+    this.port = 8080,
+    this.authToken,
+    this.allowedOrigins = const [],
+    this.securityContext,
+    this.maxBodyBytes = 10 * 1024 * 1024,
+  });
 
   bool get isRunning => _server != null;
+  int? get boundPort => _server?.port;
 
   Future<int> start({bool autoPort = true}) async {
-    int boundPort = port;
+    if (port == 0) {
+      _server = securityContext != null
+          ? await HttpServer.bindSecure(host, 0, securityContext!)
+          : await HttpServer.bind(host, 0);
+      _server!.listen(_handleRequest);
+      return _server!.port;
+    }
+    int candidatePort = port;
     int attempts = 0;
     while (attempts < 50) {
       try {
-        _server = await HttpServer.bind(host, boundPort);
+        _server = securityContext != null
+            ? await HttpServer.bindSecure(host, candidatePort, securityContext!)
+            : await HttpServer.bind(host, candidatePort);
         _server!.listen(_handleRequest);
-        return boundPort;
+        return _server!.port;
       } catch (e) {
         if (!autoPort) rethrow;
-        boundPort++;
+        candidatePort++;
         attempts++;
       }
     }
@@ -42,26 +65,79 @@ class RestServer {
     _server = null;
   }
 
+  Future<String> _readBodyBounded(HttpRequest request) async {
+    final contentLength = request.contentLength;
+    bool tooLarge = contentLength > maxBodyBytes;
+    final builder = BytesBuilder(copy: false);
+    int total = 0;
+    final maxDrain = maxBodyBytes * 8;
+    await for (final chunk in request) {
+      total += chunk.length;
+      if (total > maxBodyBytes) {
+        tooLarge = true;
+      }
+      if (tooLarge) {
+        if (total > maxDrain) break;
+        continue;
+      }
+      builder.add(chunk);
+    }
+    if (tooLarge) {
+      throw const _PayloadTooLargeException(
+        'Request payload exceeds maximum allowed size.',
+      );
+    }
+    return utf8.decode(builder.takeBytes());
+  }
+
+  bool _isAuthorized(HttpRequest request) {
+    final token = authToken;
+    if (token == null || token.isEmpty) return true;
+    final authHeader = request.headers.value(HttpHeaders.authorizationHeader);
+    if (authHeader == null || !authHeader.startsWith('Bearer ')) return false;
+    final provided = authHeader.substring(7).trim();
+    return CryptoSecurity.constantTimeEquals(
+      utf8.encode(provided),
+      utf8.encode(token),
+    );
+  }
+
   void _handleRequest(HttpRequest request) async {
     final path = request.uri.path.trim();
     final method = request.method.toUpperCase();
 
-    // CORS headers
-    request.response.headers.add('Access-Control-Allow-Origin', '*');
-    request.response.headers.add(
-      'Access-Control-Allow-Methods',
-      'GET, POST, DELETE, OPTIONS',
-    );
-    request.response.headers.add(
-      'Access-Control-Allow-Headers',
-      'Content-Type',
-    );
+    // Restrict CORS strictly to configured origins (disabled by default).
+    final origin = request.headers.value('origin');
+    if (origin != null && allowedOrigins.contains(origin)) {
+      request.response.headers.add('Access-Control-Allow-Origin', origin);
+      request.response.headers.add('Vary', 'Origin');
+      request.response.headers.add(
+        'Access-Control-Allow-Methods',
+        'GET, POST, DELETE, OPTIONS',
+      );
+      request.response.headers.add(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization',
+      );
+    }
 
     if (method == 'OPTIONS') {
-      request.response.statusCode = HttpStatus.ok;
+      request.response.statusCode = allowedOrigins.isNotEmpty
+          ? HttpStatus.ok
+          : HttpStatus.forbidden;
       await request.response.close();
       return;
     }
+
+    if (!_isAuthorized(request)) {
+      request.response.statusCode = HttpStatus.unauthorized;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(jsonEncode({'error': 'Unauthorized'}));
+      await request.response.close();
+      return;
+    }
+
+    final interpreter = Interpreter(db);
 
     try {
       if (path == '/openapi.json' && method == 'GET') {
@@ -73,18 +149,28 @@ class RestServer {
       }
 
       if ((path == '/query' || path == '/sql') && method == 'POST') {
-        final content = await utf8.decoder.bind(request).join();
-        String sql = content.trim();
-        try {
-          final body = jsonDecode(content);
-          if (body is Map && body.containsKey('sql')) {
-            sql = body['sql'].toString();
-          } else if (body is Map && body.containsKey('query')) {
-            sql = body['query'].toString();
-          }
-        } catch (_) {}
+        final content = await _readBodyBounded(request);
+        final contentType = request.headers.contentType?.mimeType.toLowerCase();
+        if (contentType != null && contentType != 'application/json') {
+          request.response.statusCode = HttpStatus.unsupportedMediaType;
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            jsonEncode({'error': 'Content-Type must be application/json.'}),
+          );
+          await request.response.close();
+          return;
+        }
+        String sql;
+        final dynamic body = jsonDecode(content);
+        if (body is Map && body.containsKey('sql') && body['sql'] is String) {
+          sql = body['sql'] as String;
+        } else if (body is Map && body.containsKey('query') && body['query'] is String) {
+          sql = body['query'] as String;
+        } else {
+          throw const FormatException('Expected JSON object with string "sql" or "query" field.');
+        }
 
-        final res = await _interpreter.executeScript(sql);
+        final res = await interpreter.executeScript(sql);
         final jsonRows = res.rows
             .map((r) => r.map((v) => v.value).toList())
             .toList();
@@ -109,13 +195,14 @@ class RestServer {
 
       final segments = path.split('/').where((s) => s.isNotEmpty).toList();
       if (segments.isEmpty) {
+        final effectivePort = _server?.port ?? port;
         request.response.headers.contentType = ContentType.json;
         request.response.write(
           jsonEncode({
             'engine': 'UltSQL REST Daemon',
             'status': 'online',
             'openapi':
-                'http://${request.headers.host ?? "localhost:$port"}/openapi.json',
+                'http://${request.headers.host ?? "localhost:$effectivePort"}/openapi.json',
             'tables': db.catalog.tables.keys.toList(),
           }),
         );
@@ -128,12 +215,24 @@ class RestServer {
         tableName = segments[1].toLowerCase();
       } else if (segments[0].toLowerCase() == 'batch' && segments.length >= 2) {
         tableName = segments[1].toLowerCase();
+      } else if (segments.length >= 2 && segments[1].toLowerCase() == 'batch') {
+        tableName = segments[0].toLowerCase();
       } else {
         tableName = segments[0].toLowerCase();
       }
 
+      if (!_safeIdentRegex.hasMatch(tableName)) {
+        request.response.statusCode = HttpStatus.badRequest;
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+          jsonEncode({'error': 'Invalid table identifier.'}),
+        );
+        await request.response.close();
+        return;
+      }
+
       if (method == 'POST') {
-        final content = await utf8.decoder.bind(request).join();
+        final content = await _readBodyBounded(request);
         final dynamic body = jsonDecode(content);
 
         if (body is List) {
@@ -198,7 +297,7 @@ class RestServer {
       }
 
       if (method == 'GET') {
-        final res = await _interpreter.executeScript(
+        final res = await interpreter.executeScript(
           "SELECT * FROM $tableName",
         );
         final jsonRows = res.rows
@@ -214,7 +313,7 @@ class RestServer {
           }),
         );
       } else if (method == 'DELETE') {
-        final res = await _interpreter.executeScript(
+        final res = await interpreter.executeScript(
           "TRUNCATE TABLE $tableName",
         );
         request.response.headers.contentType = ContentType.json;
@@ -222,6 +321,14 @@ class RestServer {
       } else {
         request.response.statusCode = HttpStatus.methodNotAllowed;
       }
+    } on _PayloadTooLargeException catch (e) {
+      request.response.statusCode = HttpStatus.requestEntityTooLarge;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(jsonEncode({'error': e.message}));
+    } on FormatException catch (e) {
+      request.response.statusCode = HttpStatus.badRequest;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(jsonEncode({'error': 'Invalid JSON payload: ${e.message}'}));
     } catch (e) {
       request.response.statusCode = HttpStatus.internalServerError;
       request.response.headers.contentType = ContentType.json;
@@ -280,4 +387,9 @@ class RestServer {
       'paths': paths,
     };
   }
+}
+
+class _PayloadTooLargeException implements Exception {
+  final String message;
+  const _PayloadTooLargeException(this.message);
 }

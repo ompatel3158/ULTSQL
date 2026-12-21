@@ -482,12 +482,10 @@ class Collection {
     final doc = findOneSync(filter);
     if (doc == null) return 0;
 
-    _hotCache.remove(doc.id);
     final oldPtr = _getPointerForDocId(doc.id);
-    final interpreter = Interpreter(db);
-    await interpreter.executeScript(
-      "DELETE FROM $tableName WHERE _id = '${_escapeSql(doc.id)}';",
-    );
+    final stmt = db.prepare('DELETE FROM $tableName WHERE _id = ?;');
+    stmt.executeSync([DbText(doc.id)]);
+    _hotCache.remove(doc.id);
     _pruneStalePrimaryKeyPointer(doc.id, oldPtr);
     return 1;
   }
@@ -499,20 +497,23 @@ class Collection {
     if (docs.isEmpty) return 0;
 
     final interpreter = Interpreter(db);
+    final stmt = db.prepare('DELETE FROM $tableName WHERE _id = ?;');
+    final deleted = <(String, BTreePointer?)>[];
     await interpreter.executeScript('BEGIN TRANSACTION;');
     try {
       for (final doc in docs) {
-        _hotCache.remove(doc.id);
         final oldPtr = _getPointerForDocId(doc.id);
-        await interpreter.executeScript(
-          "DELETE FROM $tableName WHERE _id = '${_escapeSql(doc.id)}';",
-        );
-        _pruneStalePrimaryKeyPointer(doc.id, oldPtr);
+        stmt.executeSync([DbText(doc.id)]);
+        deleted.add((doc.id, oldPtr));
       }
       await interpreter.executeScript('COMMIT;');
     } catch (_) {
       await interpreter.executeScript('ROLLBACK;');
       rethrow;
+    }
+    for (final (id, oldPtr) in deleted) {
+      _hotCache.remove(id);
+      _pruneStalePrimaryKeyPointer(id, oldPtr);
     }
 
     return docs.length;
@@ -689,8 +690,6 @@ class Collection {
     _cacheDoc(doc);
     return doc;
   }
-
-  String _escapeSql(String s) => s.replaceAll("'", "''");
 }
 
 /// A fluent query cursor for documents supporting sorting, skip, limit, and projection.

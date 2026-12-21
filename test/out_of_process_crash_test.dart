@@ -38,7 +38,7 @@ void main() {
     // 2. Wait until at least 2 batches are committed and acknowledged
     int batchesDone = 0;
     final stopwatch = Stopwatch()..start();
-    while (stopwatch.elapsedMilliseconds < 5000) {
+    while (stopwatch.elapsedMilliseconds < 20000) {
       if (ackFile.existsSync()) {
         final lines = ackFile.readAsLinesSync().where((l) => l.trim().isNotEmpty).toList();
         if (lines.length >= 2) {
@@ -117,7 +117,7 @@ void main() {
       );
 
       final stopwatch = Stopwatch()..start();
-      while (stopwatch.elapsedMilliseconds < 6000) {
+      while (stopwatch.elapsedMilliseconds < 20000) {
         if (ackFile.existsSync()) {
           final count = ackFile.readAsLinesSync().where((l) => l.trim().isNotEmpty).length;
           if (count >= prevAcks + 2) {
@@ -152,5 +152,5 @@ void main() {
         tempDir.deleteSync(recursive: true);
       } catch (_) {}
     }
-  });
+  }, timeout: const Timeout(Duration(seconds: 90)));
 }

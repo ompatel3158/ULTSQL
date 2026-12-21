@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import '../cache/page_cache.dart';
 import '../executor/interpreter.dart';
 import '../executor/value.dart';
 
@@ -11,6 +12,8 @@ class PgWireServer {
   final int port;
   final String address;
   final SecurityContext? securityContext;
+  final String? password;
+  final int maxMessageBytes;
   ServerSocket? _server;
 
   PgWireServer(
@@ -18,6 +21,8 @@ class PgWireServer {
     this.port = 5432,
     this.address = '127.0.0.1',
     this.securityContext,
+    this.password,
+    this.maxMessageBytes = 16 * 1024 * 1024,
   });
 
   Future<int> start({bool autoPort = true}) async {
@@ -25,10 +30,28 @@ class PgWireServer {
     int attempts = 0;
     while (attempts < 50) {
       try {
-        _server = await ServerSocket.bind(address, boundPort);
-        print('PgWireServer listening on $address:$boundPort');
-        _server!.listen(_handleConnection);
-        return boundPort;
+        final serverCompleter = Completer<ServerSocket>();
+        runZonedGuarded(() {
+          ServerSocket.bind(address, boundPort).then((srv) {
+            srv.listen(
+              _handleConnection,
+              onError: (_) {},
+              cancelOnError: false,
+            );
+            if (!serverCompleter.isCompleted) serverCompleter.complete(srv);
+          }, onError: (Object e, StackTrace st) {
+            if (!serverCompleter.isCompleted) {
+              serverCompleter.completeError(e, st);
+            }
+          });
+        }, (error, stack) {
+          // Absorb asynchronous SocketException write errors from abruptly
+          // disconnected peers so a single client cannot crash the server.
+        });
+        _server = await serverCompleter.future;
+        final actualPort = _server!.port;
+        print('PgWireServer listening on $address:$actualPort');
+        return actualPort;
       } catch (e) {
         if (!autoPort) rethrow;
         boundPort++;
@@ -47,8 +70,16 @@ class PgWireServer {
   void _handleConnection(Socket socket) {
     final sessionCtx = db.cache.createSessionContext();
     runZonedGuarded(() {
-      _PgConnectionHandler(socket, db, securityContext).handle();
+      _PgConnectionHandler(
+        socket,
+        db,
+        securityContext: securityContext,
+        password: password,
+        maxMessageBytes: maxMessageBytes,
+        sessionCtx: sessionCtx,
+      ).handle();
     }, (error, stack) {
+      db.cache.removeSessionContext(sessionCtx);
       print('PgWire connection unhandled error: $error\n$stack');
       try {
         socket.destroy();
@@ -61,13 +92,26 @@ class _PgConnectionHandler {
   Socket socket;
   final Database db;
   final SecurityContext? securityContext;
+  final String? password;
+  final int maxMessageBytes;
+  final SessionTxContext sessionCtx;
   late Interpreter interpreter;
   bool _startupComplete = false;
+  bool _awaitingPassword = false;
   String _lastQuery = '';
   final List<int> _buffer = [];
   StreamSubscription<Uint8List>? _subscription;
+  bool _closed = false;
+  Future<void> _processingChain = Future.value();
 
-  _PgConnectionHandler(this.socket, this.db, [this.securityContext]) {
+  _PgConnectionHandler(
+    this.socket,
+    this.db, {
+    this.securityContext,
+    this.password,
+    this.maxMessageBytes = 16 * 1024 * 1024,
+    required this.sessionCtx,
+  }) {
     interpreter = Interpreter(db);
   }
 
@@ -75,56 +119,154 @@ class _PgConnectionHandler {
     _attachListener();
   }
 
+  void _cleanup() {
+    _closed = true;
+    _subscription?.cancel();
+    _subscription = null;
+    db.cache.removeSessionContext(sessionCtx);
+  }
+
+  Future<void> _safeClose() async {
+    try {
+      await socket.flush();
+    } catch (_) {}
+    try {
+      await socket.close();
+    } catch (_) {
+      try {
+        socket.destroy();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _sendErrorAndClose(String message) async {
+    _sendErrorResponse(message);
+    try {
+      await socket.flush();
+    } catch (_) {}
+    _cleanup();
+    try {
+      await socket.close();
+    } catch (_) {
+      try {
+        socket.destroy();
+      } catch (_) {}
+    }
+  }
+
   void _attachListener() {
+    socket.done.catchError((_) {});
     _subscription = socket.listen(
       (data) {
+        if (_closed) return;
         _buffer.addAll(data);
-        _processBuffer();
+        if (_buffer.length > maxMessageBytes) {
+          _processingChain = _processingChain.then(
+            (_) => _sendErrorAndClose('Message exceeds maximum allowed size.'),
+          );
+          return;
+        }
+        _processingChain = _processingChain
+            .then((_) => _closed ? Future<void>.value() : _processBuffer())
+            .catchError((e) {
+          _cleanup();
+          try {
+            socket.destroy();
+          } catch (_) {}
+        });
       },
       onError: (e) {
-        print('PgWireServer connection error: $e');
-        _subscription?.cancel();
-        socket.close();
+        _cleanup();
+        try {
+          socket.destroy();
+        } catch (_) {}
       },
       onDone: () {
-        _subscription?.cancel();
-        socket.close();
+        _cleanup();
+        try {
+          socket.close();
+        } catch (_) {}
       },
     );
+  }
+
+  void _finishStartup() {
+    _startupComplete = true;
+    _awaitingPassword = false;
+    _sendAuthenticationOk();
+    _sendParameterStatus('server_version', '15.0');
+    _sendParameterStatus('client_encoding', 'UTF8');
+    _sendParameterStatus('server_encoding', 'UTF8');
+    _sendParameterStatus('DateStyle', 'ISO, MDY');
+    _sendParameterStatus('integer_datetimes', 'on');
+    _sendParameterStatus('TimeZone', 'UTC');
+    _sendBackendKeyData(12345, 67890);
+    _sendReadyForQuery();
   }
 
   Future<void> _processBuffer() async {
     while (true) {
       if (!_startupComplete) {
+        if (_awaitingPassword) {
+          if (_buffer.length < 5) return;
+          final msgType = String.fromCharCode(_buffer[0]);
+          final length = _readInt32(1);
+          if (length < 4 || length > maxMessageBytes) {
+            await _sendErrorAndClose('Invalid authentication message length.');
+            return;
+          }
+          if (_buffer.length < length + 1) return;
+          final payload = _buffer.sublist(5, length + 1);
+          _buffer.removeRange(0, length + 1);
+          if (msgType != 'p') {
+            await _sendErrorAndClose('Password message required.');
+            return;
+          }
+          final provided = utf8.decode(payload, allowMalformed: true).replaceAll('\x00', '');
+          final ok = CryptoSecurity.constantTimeEquals(
+            utf8.encode(provided),
+            utf8.encode(password!),
+          );
+          if (!ok) {
+            await _sendErrorAndClose('Authentication failed.');
+            return;
+          }
+          _finishStartup();
+          continue;
+        }
+
         if (_buffer.length < 8) return;
         final length = _readInt32(0);
+        if (length < 8 || length > maxMessageBytes) {
+          await _sendErrorAndClose('Invalid startup message length.');
+          return;
+        }
         if (_buffer.length < length) return;
 
         final protocol = _readInt32(4);
         if (protocol == 80877103) {
-          // SSLRequest
+          // SSLRequest: only advertise 'S' when a SecurityContext is actually configured.
           _buffer.removeRange(0, length);
-          if (db.config.enableTlsEncryption) {
+          if (db.config.enableTlsEncryption && securityContext != null) {
             _safeAdd([83]); // 'S'
             await socket.flush();
-            if (securityContext != null) {
-              await _subscription?.cancel();
-              _subscription = null;
-              final remaining =
-                  _buffer.isNotEmpty ? Uint8List.fromList(_buffer) : null;
-              _buffer.clear();
-              try {
-                final secureSocket = await SecureSocket.secureServer(
-                  socket,
-                  securityContext!,
-                  bufferedData: remaining,
-                );
-                socket = secureSocket;
-                _attachListener();
-              } catch (e) {
-                print('TLS handshake error: $e');
-                socket.destroy();
-              }
+            await _subscription?.cancel();
+            _subscription = null;
+            final remaining =
+                _buffer.isNotEmpty ? Uint8List.fromList(_buffer) : null;
+            _buffer.clear();
+            try {
+              final secureSocket = await SecureSocket.secureServer(
+                socket,
+                securityContext!,
+                bufferedData: remaining,
+              );
+              socket = secureSocket;
+              _attachListener();
+            } catch (e) {
+              print('TLS handshake error: $e');
+              _cleanup();
+              socket.destroy();
             }
             return;
           } else {
@@ -134,23 +276,26 @@ class _PgConnectionHandler {
         }
 
         // Complete startup
-        _startupComplete = true;
         _buffer.removeRange(0, length);
-
-        _sendAuthenticationOk();
-        _sendParameterStatus('server_version', '15.0');
-        _sendParameterStatus('client_encoding', 'UTF8');
-        _sendParameterStatus('server_encoding', 'UTF8');
-        _sendParameterStatus('DateStyle', 'ISO, MDY');
-        _sendParameterStatus('integer_datetimes', 'on');
-        _sendParameterStatus('TimeZone', 'UTC');
-        _sendBackendKeyData(12345, 67890);
-        _sendReadyForQuery();
+        if (password != null && password!.isNotEmpty) {
+          _awaitingPassword = true;
+          final buf = BytesBuilder();
+          buf.addByte(82); // 'R'
+          buf.add(_encodeInt32(8));
+          buf.add(_encodeInt32(3)); // AuthenticationCleartextPassword
+          _safeAdd(buf.takeBytes());
+          continue;
+        }
+        _finishStartup();
       } else {
         if (_buffer.length < 5) return;
         final msgType = String.fromCharCode(_buffer[0]);
         final length = _readInt32(1);
-        if (length < 4 || length + 1 > _buffer.length) return;
+        if (length < 4 || length > maxMessageBytes) {
+          await _sendErrorAndClose('Invalid message length.');
+          return;
+        }
+        if (length + 1 > _buffer.length) return;
 
         final payload = _buffer.sublist(5, length + 1);
         _buffer.removeRange(0, length + 1);
@@ -204,7 +349,8 @@ class _PgConnectionHandler {
           _sendReadyForQuery();
         } else if (msgType == 'X') {
           // Terminate
-          socket.close();
+          _cleanup();
+          await _safeClose();
           return;
         }
       }
@@ -268,26 +414,30 @@ class _PgConnectionHandler {
       if (sendReady) _sendReadyForQuery();
     } catch (e) {
       // ErrorResponse 'E'
-      final buf = BytesBuilder();
-      buf.addByte(69); // 'E'
-
-      final msgBuf = BytesBuilder();
-      msgBuf.addByte(83); // Severity
-      msgBuf.add(utf8.encode('ERROR'));
-      msgBuf.addByte(0);
-
-      msgBuf.addByte(77); // Message
-      msgBuf.add(utf8.encode(e.toString()));
-      msgBuf.addByte(0);
-
-      msgBuf.addByte(0); // null terminator
-
-      buf.add(_encodeInt32(msgBuf.length + 4));
-      buf.add(msgBuf.takeBytes());
-      _safeAdd(buf.takeBytes());
+      _sendErrorResponse(e.toString());
 
       if (sendReady) _sendReadyForQuery();
     }
+  }
+
+  void _sendErrorResponse(String message) {
+    final buf = BytesBuilder();
+    buf.addByte(69); // 'E'
+
+    final msgBuf = BytesBuilder();
+    msgBuf.addByte(83); // Severity
+    msgBuf.add(utf8.encode('ERROR'));
+    msgBuf.addByte(0);
+
+    msgBuf.addByte(77); // Message
+    msgBuf.add(utf8.encode(message));
+    msgBuf.addByte(0);
+
+    msgBuf.addByte(0); // null terminator
+
+    buf.add(_encodeInt32(msgBuf.length + 4));
+    buf.add(msgBuf.takeBytes());
+    _safeAdd(buf.takeBytes());
   }
 
   void _sendAuthenticationOk() {
@@ -324,7 +474,7 @@ class _PgConnectionHandler {
     final buf = BytesBuilder();
     buf.addByte(90); // 'Z'
     buf.add(_encodeInt32(5)); // length
-    buf.addByte(73); // 'I' for idle
+    buf.addByte(db.cache.isTransactionActive ? 84 : 73); // 'T' in tx, 'I' idle
     _safeAdd(buf.takeBytes());
   }
 

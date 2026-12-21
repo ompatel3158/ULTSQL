@@ -67,6 +67,14 @@ class DatabaseLockException implements Exception {
   String toString() => 'DatabaseLockException: $message';
 }
 
+/// Thrown when attempting to mutate a database opened with `readOnly: true`.
+class DatabaseReadOnlyException implements Exception {
+  final String message;
+  DatabaseReadOnlyException([this.message = 'Database is opened in read-only mode.']);
+  @override
+  String toString() => 'DatabaseReadOnlyException: $message';
+}
+
 /// Represents a physical or in-memory UltSQL database instance.
 class Database {
   final String directory;
@@ -152,12 +160,21 @@ class Database {
     return outController.stream;
   }
 
+  void _assertWritable(String operation) {
+    if (readOnly) {
+      throw DatabaseReadOnlyException(
+        'Cannot execute $operation: database is opened in read-only mode.',
+      );
+    }
+  }
+
   /// High-throughput public batch insert API.
   Future<QueryResult> insertBatch(
     String tableName,
     List<List<dynamic>> rows, {
     List<String>? columnNames,
   }) async {
+    _assertWritable('insertBatch');
     final interpreter = Interpreter(this);
     return interpreter.insertBatch(tableName, rows, columnNames: columnNames);
   }
@@ -168,6 +185,7 @@ class Database {
     List<List<dynamic>> rows, {
     List<String>? columnNames,
   }) {
+    _assertWritable('insertBatchSync');
     final interpreter = Interpreter(this);
     return interpreter.insertBatchSync(tableName, rows, columnNames: columnNames);
   }
@@ -178,6 +196,7 @@ class Database {
     List<List<dynamic>> rows, {
     List<String>? columnNames,
   }) async {
+    _assertWritable('turboInsertBatch');
     final interpreter = Interpreter(this);
     return interpreter.insertBatch(tableName, rows, columnNames: columnNames);
   }
@@ -188,6 +207,7 @@ class Database {
     List<List<dynamic>> rows, {
     List<String>? columnNames,
   }) {
+    _assertWritable('turboInsertBatchSync');
     final interpreter = Interpreter(this);
     return interpreter.insertBatchSync(tableName, rows, columnNames: columnNames);
   }
@@ -197,6 +217,7 @@ class Database {
     String tableName,
     List<Map<String, dynamic>> records,
   ) async {
+    _assertWritable('insertBatchRecords');
     final interpreter = Interpreter(this);
     return interpreter.insertBatchRecords(tableName, records);
   }
@@ -206,6 +227,7 @@ class Database {
     String tableName,
     List<Map<String, dynamic>> records,
   ) {
+    _assertWritable('insertBatchRecordsSync');
     final interpreter = Interpreter(this);
     return interpreter.insertBatchRecordsSync(tableName, records);
   }
@@ -355,7 +377,7 @@ class Database {
     this.lockTimeout = Duration.zero,
   }) {
     config = EngineConfig.defaultConfig();
-    catalog = Catalog(directory);
+    catalog = Catalog(directory)..readOnly = readOnly;
     cache = PageCache(
       maxCapacity: maxCapacity,
       dbDirectory: directory,
@@ -383,14 +405,15 @@ class Database {
 
   void _initCrypto(String passphrase, AuthEnvelopeMode authEnvelopeMode) {
     if (directory == ':memory:') {
-      final salt = Uint8List.fromList(utf8.encode('ULTSQL_MEM_SALT_STATIC_16B!'));
+      final salt = CryptoSecurity.generateSalt(16);
       final derived = CryptoSecurity.pbkdf2DeriveKeys(
         passphrase,
         salt,
-        iterations: 1000,
+        iterations: CryptoSecurity.defaultIterations,
       );
       cache.setCryptoKeys(derived.encKey, derived.authKey, mode: authEnvelopeMode);
       catalog.encryptionKey = derived.encKey;
+      catalog.authKey = derived.authKey;
       return;
     }
 
@@ -398,16 +421,35 @@ class Database {
     const markerText = 'ULTSQL_VERIFY_OK_2026';
     final markerPlaintext = Uint8List.fromList(utf8.encode(markerText));
 
+    List<int> metaAuthPayload(
+      int version,
+      String saltB64,
+      int iterations,
+      String envelopeMode,
+      String markerIvB64,
+      String markerB64,
+    ) =>
+        utf8.encode('$version|$saltB64|$iterations|$envelopeMode|$markerIvB64|$markerB64');
+
     if (metaFile.existsSync()) {
       final content = metaFile.readAsStringSync();
       final json = jsonDecode(content) as Map<String, dynamic>;
-      final salt = base64Decode(json['salt'] as String);
+      final version = json['version'] as int? ?? 1;
+      final saltB64 = json['salt'] as String;
+      final salt = base64Decode(saltB64);
       final iterations = json['iterations'] as int? ?? CryptoSecurity.defaultIterations;
-      final modeStr = json['envelopeMode'] as String?;
+      if (iterations < CryptoSecurity.defaultIterations) {
+        throw DatabaseIntegrityException(
+          "Security metadata PBKDF2 iterations ($iterations) below minimum floor (${CryptoSecurity.defaultIterations}).",
+          filePath: metaFile.path,
+        );
+      }
+      final modeStr = json['envelopeMode'] as String? ?? 'inPage';
       final mode = (modeStr == 'companion')
           ? AuthEnvelopeMode.companion
           : AuthEnvelopeMode.inPage;
-      final markerCiphertext = base64Decode(json['verificationMarker'] as String);
+      final markerB64 = json['verificationMarker'] as String;
+      final markerCiphertext = base64Decode(markerB64);
       final expectedTag = base64Decode(json['verificationTag'] as String);
 
       final derived = CryptoSecurity.pbkdf2DeriveKeys(
@@ -416,53 +458,121 @@ class Database {
         iterations: iterations,
       );
 
-      final calculatedTag =
-          Hmac(sha256, derived.authKey).convert(markerCiphertext).bytes;
-      if (!CryptoSecurity.constantTimeEquals(calculatedTag, expectedTag)) {
-        derived.wipe();
-        throw DatabaseIntegrityException(
-          "Invalid database passphrase or corrupted security metadata.",
-          filePath: metaFile.path,
-        );
-      }
-
-      final decryptedMarker = Uint8List.fromList(markerCiphertext);
-      AesCtr(derived.encKey).cryptPage(0, decryptedMarker);
-      if (utf8.decode(decryptedMarker, allowMalformed: true) != markerText) {
-        derived.wipe();
-        throw DatabaseIntegrityException(
-          "Invalid database passphrase or corrupted security metadata.",
-          filePath: metaFile.path,
-        );
+      final metaAuthKey = CryptoSecurity.deriveSubkey(derived.authKey, 'security.meta.auth');
+      final metaEncKey = CryptoSecurity.deriveSubkey(derived.encKey, 'security.meta.enc');
+      final aes = AesCtr(metaEncKey);
+      try {
+        if (version >= 2) {
+          final markerIvB64 = json['markerIv'] as String? ?? '';
+          final markerIv = base64Decode(markerIvB64);
+          final payload = metaAuthPayload(
+            version,
+            saltB64,
+            iterations,
+            modeStr,
+            markerIvB64,
+            markerB64,
+          );
+          final calculatedTag = Hmac(sha256, metaAuthKey).convert(payload).bytes;
+          if (!CryptoSecurity.constantTimeEquals(calculatedTag, expectedTag)) {
+            derived.wipe();
+            throw DatabaseIntegrityException(
+              "Invalid database passphrase or corrupted security metadata.",
+              filePath: metaFile.path,
+            );
+          }
+          final decryptedMarker = Uint8List.fromList(markerCiphertext);
+          aes.cryptWithIv(markerIv, decryptedMarker);
+          if (utf8.decode(decryptedMarker, allowMalformed: true) != markerText) {
+            derived.wipe();
+            throw DatabaseIntegrityException(
+              "Invalid database passphrase or corrupted security metadata.",
+              filePath: metaFile.path,
+            );
+          }
+        } else {
+          final calculatedTag =
+              Hmac(sha256, derived.authKey).convert(markerCiphertext).bytes;
+          if (!CryptoSecurity.constantTimeEquals(calculatedTag, expectedTag)) {
+            derived.wipe();
+            throw DatabaseIntegrityException(
+              "Invalid database passphrase or corrupted security metadata.",
+              filePath: metaFile.path,
+            );
+          }
+          final decryptedMarker = Uint8List.fromList(markerCiphertext);
+          final legacyAes = AesCtr(derived.encKey);
+          try {
+            legacyAes.cryptPage(0, decryptedMarker);
+          } finally {
+            legacyAes.wipe();
+          }
+          if (utf8.decode(decryptedMarker, allowMalformed: true) != markerText) {
+            derived.wipe();
+            throw DatabaseIntegrityException(
+              "Invalid database passphrase or corrupted security metadata.",
+              filePath: metaFile.path,
+            );
+          }
+        }
+      } finally {
+        aes.wipe();
+        CryptoSecurity.wipe(metaAuthKey);
+        CryptoSecurity.wipe(metaEncKey);
       }
 
       cache.setCryptoKeys(derived.encKey, derived.authKey, mode: mode);
       catalog.encryptionKey = derived.encKey;
+      catalog.authKey = derived.authKey;
     } else {
       metaFile.parent.createSync(recursive: true);
       final salt = CryptoSecurity.generateSalt(16);
+      final saltB64 = base64Encode(salt);
       final derived = CryptoSecurity.pbkdf2DeriveKeys(
         passphrase,
         salt,
         iterations: CryptoSecurity.defaultIterations,
       );
+      final metaAuthKey = CryptoSecurity.deriveSubkey(derived.authKey, 'security.meta.auth');
+      final metaEncKey = CryptoSecurity.deriveSubkey(derived.encKey, 'security.meta.enc');
+      final aes = AesCtr(metaEncKey);
+      final markerIv = CryptoSecurity.generateIv(16);
+      final markerIvB64 = base64Encode(markerIv);
       final markerCiphertext = Uint8List.fromList(markerPlaintext);
-      AesCtr(derived.encKey).cryptPage(0, markerCiphertext);
-      final tag =
-          Hmac(sha256, derived.authKey).convert(markerCiphertext).bytes;
+      final modeStr =
+          authEnvelopeMode == AuthEnvelopeMode.companion ? 'companion' : 'inPage';
+      late final List<int> tag;
+      try {
+        aes.cryptWithIv(markerIv, markerCiphertext);
+        final markerB64 = base64Encode(markerCiphertext);
+        final payload = metaAuthPayload(
+          2,
+          saltB64,
+          CryptoSecurity.defaultIterations,
+          modeStr,
+          markerIvB64,
+          markerB64,
+        );
+        tag = Hmac(sha256, metaAuthKey).convert(payload).bytes;
 
-      final data = {
-        'version': 1,
-        'salt': base64Encode(salt),
-        'iterations': CryptoSecurity.defaultIterations,
-        'envelopeMode':
-            authEnvelopeMode == AuthEnvelopeMode.companion ? 'companion' : 'inPage',
-        'verificationMarker': base64Encode(markerCiphertext),
-        'verificationTag': base64Encode(tag),
-      };
-      metaFile.writeAsStringSync(jsonEncode(data));
+        final data = {
+          'version': 2,
+          'salt': saltB64,
+          'iterations': CryptoSecurity.defaultIterations,
+          'envelopeMode': modeStr,
+          'markerIv': markerIvB64,
+          'verificationMarker': markerB64,
+          'verificationTag': base64Encode(tag),
+        };
+        metaFile.writeAsStringSync(jsonEncode(data), flush: true);
+      } finally {
+        aes.wipe();
+        CryptoSecurity.wipe(metaAuthKey);
+        CryptoSecurity.wipe(metaEncKey);
+      }
       cache.setCryptoKeys(derived.encKey, derived.authKey, mode: authEnvelopeMode);
       catalog.encryptionKey = derived.encKey;
+      catalog.authKey = derived.authKey;
     }
   }
 
@@ -1206,24 +1316,27 @@ class PreparedStatement {
         ? params
         : params.map<DbValue>((p) => p is DbValue ? p : DbValue.parseLiteral(p)).toList();
     JitCompiler.currentParams = dbParams;
-    var res = (statement is InsertStmt)
-        ? _interpreter._executeInsert(statement as InsertStmt)
-        : _interpreter._executeNodeSync(statement);
-    if (res is Function) {
-      res = await (res as dynamic)();
+    try {
+      var res = (statement is InsertStmt)
+          ? _interpreter._executeInsert(statement as InsertStmt)
+          : _interpreter._executeNodeSync(statement);
+      if (res is Function) {
+        res = await (res as dynamic)();
+      }
+      if (res is Future) {
+        res = await res;
+      }
+      _interpreter._flushDelayedIndexUpdates();
+      if (!_interpreter.db.cache.isTransactionActive) {
+        _interpreter._flushActiveTablePages();
+      }
+      if (res is QueryResult) {
+        return res;
+      }
+      return QueryResult(columns: [], rows: [], message: res.toString());
+    } finally {
+      JitCompiler.currentParams = null;
     }
-    if (res is Future) {
-      res = await res;
-    }
-    _interpreter._flushDelayedIndexUpdates();
-    if (!_interpreter.db.cache.isTransactionActive) {
-      _interpreter._flushActiveTablePages();
-    }
-    JitCompiler.currentParams = null;
-    if (res is QueryResult) {
-      return res;
-    }
-    return QueryResult(columns: [], rows: [], message: res.toString());
   }
 
   QueryResult executeSync([List<dynamic> params = const []]) {
@@ -1234,24 +1347,28 @@ class PreparedStatement {
         ? params
         : params.map<DbValue>((p) => p is DbValue ? p : DbValue.parseLiteral(p)).toList();
     JitCompiler.currentParams = dbParams;
-    final res = (statement is InsertStmt)
-        ? _interpreter._executeInsert(statement as InsertStmt)
-        : _interpreter._executeNodeSync(statement);
-    if (res is Future) {
-      throw Exception("Asynchronous operation encountered in executeSync.");
+    try {
+      final res = (statement is InsertStmt)
+          ? _interpreter._executeInsert(statement as InsertStmt)
+          : _interpreter._executeNodeSync(statement);
+      if (res is Future) {
+        throw Exception("Asynchronous operation encountered in executeSync.");
+      }
+      _interpreter._flushDelayedIndexUpdates();
+      if (!_interpreter.db.cache.isTransactionActive) {
+        _interpreter._flushActiveTablePages();
+      }
+      if (res is QueryResult) {
+        return res;
+      }
+      return QueryResult(columns: [], rows: [], message: res.toString());
+    } finally {
+      JitCompiler.currentParams = null;
     }
-    _interpreter._flushDelayedIndexUpdates();
-    if (!_interpreter.db.cache.isTransactionActive) {
-      _interpreter._flushActiveTablePages();
-    }
-    JitCompiler.currentParams = null;
-    if (res is QueryResult) {
-      return res;
-    }
-    return QueryResult(columns: [], rows: [], message: res.toString());
   }
 
   QueryResult executeBatchSync(List<List<DbValue>> batchParams) {
+    db._assertWritable('executeBatchSync');
     if (statement is! InsertStmt) {
       throw Exception(
         "Batch execution is only supported for INSERT statements.",
@@ -1264,10 +1381,6 @@ class PreparedStatement {
       throw Exception("Table '$tableName' does not exist.");
     }
 
-    if (schema.isColumnar) {
-      throw Exception("Batch insert is not supported on columnar tables.");
-    }
-
     // Check if we can use a fast path: all values are simple placeholders in order (e.g. ?, ?, ?)
     bool isSimplePlaceholders = true;
     for (int i = 0; i < insertStmt.values.length; i++) {
@@ -1277,15 +1390,6 @@ class PreparedStatement {
         break;
       }
     }
-
-    final rowTable = _interpreter._rowTableCache.putIfAbsent(
-      tableName,
-      () => RowTableFile(
-        cache: db.cache,
-        tableName: schema.name,
-        dbDirectory: db.directory,
-      ),
-    );
 
     final currentTxId = db.cache.currentMvccTx?.txId ?? 0;
 
@@ -1328,14 +1432,12 @@ class PreparedStatement {
       rowsValues = batchParams;
     } else {
       rowsValues = <List<DbValue>>[];
-      // Pre-compile JIT value expressions
       final valueJits = insertStmt.values
           .map((expr) => JitCompiler.compile(expr))
           .toList();
       for (int r = 0; r < batchParams.length; r++) {
         final params = batchParams[r];
         JitCompiler.currentParams = params;
-
         final rowValues = <DbValue>[];
         for (int i = 0; i < valueJits.length; i++) {
           final val = valueJits[i](_interpreter._env);
@@ -1360,6 +1462,80 @@ class PreparedStatement {
       }
       JitCompiler.currentParams = null;
     }
+
+    if (schema.isColumnar) {
+      final colTable = _interpreter._colTableCache.putIfAbsent(
+        tableName,
+        () => ColumnTableFile(
+          cache: db.cache,
+          tableName: schema.name,
+          dbDirectory: db.directory,
+          schema: schema,
+        ),
+      );
+      final startLogicalRow = colTable.insertBatchSync(rowsValues);
+      final stats = db.catalog.getOrCreateStats(tableName);
+      stats.rowCount += rowsValues.length;
+
+      final tableIndexes = db.catalog.getIndexesForTable(tableName);
+      for (final idx in tableIndexes) {
+        final cIdx = schema.columnNamesLower.indexOf(idx.columnName.toLowerCase());
+        if (cIdx == -1) continue;
+        if (idx.usingMethod == 'hnsw') {
+          final indexFile = '${db.directory}/${idx.name.toLowerCase()}.hnsw';
+          final hnsw = _interpreter._hnswCache.putIfAbsent(indexFile, () {
+            final h = HnswIndex(
+              indexPath: indexFile,
+              autoSave: false,
+              encryptionKey: db.cache.encryptionKey,
+              authKey: db.cache.authKey,
+            );
+            h.initSync();
+            return h;
+          });
+          for (int r = 0; r < rowsValues.length; r++) {
+            final val = rowsValues[r][cIdx];
+            if (val is DbVector) {
+              final rowIdx = startLogicalRow + r;
+              hnsw.insertSync(val, rowIdx >> 16, rowIdx & 0xFFFF);
+            }
+          }
+          _interpreter._dirtyHnswIndexes.add(indexFile);
+        } else if (idx.usingMethod == 'ivf_flat' || idx.usingMethod == 'ivf') {
+          final indexFile = '${db.directory}/${idx.name.toLowerCase()}.ivf_flat';
+          final ivf = IvfFlatIndex(
+            indexPath: indexFile,
+            autoSave: false,
+            encryptionKey: db.cache.encryptionKey,
+            authKey: db.cache.authKey,
+          );
+          ivf.initSync();
+          for (int r = 0; r < rowsValues.length; r++) {
+            final val = rowsValues[r][cIdx];
+            if (val is DbVector) {
+              final rowIdx = startLogicalRow + r;
+              ivf.insertSync(val, rowIdx >> 16, rowIdx & 0xFFFF);
+            }
+          }
+          ivf.saveSync();
+        }
+      }
+      db.notifyTableMutated(tableName);
+      return QueryResult(
+        columns: [],
+        rows: [],
+        message: "${rowsValues.length} rows inserted into columnar table '$tableName'.",
+      );
+    }
+
+    final rowTable = _interpreter._rowTableCache.putIfAbsent(
+      tableName,
+      () => RowTableFile(
+        cache: db.cache,
+        tableName: schema.name,
+        dbDirectory: db.directory,
+      ),
+    );
 
     // Queue index updates if needed
     final tableIndexes = db.catalog.getIndexesForTable(tableName);
@@ -1540,6 +1716,7 @@ class PreparedStatement {
 
 /// High-performance SQL and PL/SQL script executor for UltSQL.
 class Interpreter {
+  static const int _maxAstCacheSize = 2000;
   static final Map<String, List<ASTNode>> _astCache = {};
   static final RegExp _fastDeleteRegex = RegExp(
     r'^delete\s+from\s+([a-zA-Z0-9_]+)\s+where\s+([a-zA-Z0-9_]+)\s*=\s*([0-9]+)$',
@@ -1649,6 +1826,7 @@ class Interpreter {
           rest = rest.substring(10).trim();
         }
         if (!rest.contains(' ') && rest.isNotEmpty) {
+          db._assertWritable('DROP TABLE');
           final res = _executeDropTable(DropTableStmt(rest, ifExists: ifExists));
           stopwatch.stop();
           if (db.config.enableAuditLogging) {
@@ -1669,6 +1847,7 @@ class Interpreter {
             : lowerSqlTrimmed;
         final m = _fastDeleteRegex.firstMatch(clean);
         if (m != null) {
+          db._assertWritable('DELETE');
           final tName = m.group(1)!;
           final cName = m.group(2)!;
           final val = int.parse(m.group(3)!);
@@ -1695,6 +1874,7 @@ class Interpreter {
             : trimmedSql;
         final m = _fastUpdateRegex.firstMatch(clean);
         if (m != null) {
+          db._assertWritable('UPDATE');
           final tName = m.group(1)!;
           final setCol = m.group(2)!;
           final setVal = m.group(3)!;
@@ -1728,6 +1908,7 @@ class Interpreter {
             : lowerSqlTrimmed;
         final m = _fastCreateIndexRegex.firstMatch(clean);
         if (m != null) {
+          db._assertWritable('CREATE INDEX');
           final idxName = m.group(1)!;
           final tName = m.group(2)!;
           final cName = m.group(3)!.replaceAll(' ', '');
@@ -1778,6 +1959,9 @@ class Interpreter {
           statements = parser.parseScript();
 
           if (!sqlScript.toLowerCase().contains('set engine_option')) {
+            if (_astCache.length >= _maxAstCacheSize) {
+              _astCache.remove(_astCache.keys.first);
+            }
             _astCache[sqlScript] = statements;
           }
         }
@@ -1951,6 +2135,44 @@ class Interpreter {
 
   dynamic _executeNodeSync(ASTNode node) {
     JitCompiler.activeInterpreter = this;
+    if (db.readOnly &&
+        (node is CreateTableStmt ||
+            node is CreateForeignTableStmt ||
+            node is CreateViewStmt ||
+            node is DropViewStmt ||
+            node is RefreshMaterializedViewStmt ||
+            node is AlterTableStmt ||
+            node is CreateIndexStmt ||
+            node is InsertStmt ||
+            node is DeleteStmt ||
+            node is UpdateStmt ||
+            node is DropTableStmt ||
+            node is DropIndexStmt ||
+            node is TruncateTableStmt ||
+            node is CreateProcedureStmt ||
+            node is CreateFunctionStmt ||
+            node is CreateTriggerStmt ||
+            node is CreateRelationshipStmt ||
+            node is CreatePolicyStmt ||
+            node is CreateMacroStmt ||
+            node is GrantStmt ||
+            node is RevokeStmt ||
+            node is VacuumStmt ||
+            node is GenerateStmt ||
+            node is CreateDatabaseStmt)) {
+      throw DatabaseReadOnlyException(
+        'Cannot execute ${node.runtimeType}: database is opened in read-only mode.',
+      );
+    }
+    if (node is CreateViewStmt) {
+      return _executeCreateView(node);
+    }
+    if (node is DropViewStmt) {
+      return _executeDropView(node);
+    }
+    if (node is RefreshMaterializedViewStmt) {
+      return _executeRefreshMaterializedView(node);
+    }
     if (node is ReturnStmt) {
       final valFn = _jitCache.putIfAbsent(
         node.expr,
@@ -2438,6 +2660,7 @@ END;
       isColumnar: isColumnar,
       columnPrimaryKey: stmt.columns.map((c) => c.isPrimaryKey).toList(),
       columnUnique: stmt.columns.map((c) => c.isUnique).toList(),
+      columnNotNull: stmt.columns.map((c) => c.isNotNull).toList(),
       columnReferencesTable: stmt.columns
           .map((c) => c.referencesTable)
           .toList(),
@@ -2446,6 +2669,10 @@ END;
           .toList(),
       columnOnDeleteCascade: stmt.columns
           .map((c) => c.onDeleteCascade)
+          .toList(),
+      columnDefaultValues: stmt.columns.map((c) => c.defaultValue).toList(),
+      columnCheckExpressions: stmt.columns
+          .map((c) => c.checkExpression)
           .toList(),
       columnMaskedWith: stmt.columns.map((c) => c.maskedWith).toList(),
       partitionByColumn: stmt.partitionBy?.columnName,
@@ -3497,6 +3724,7 @@ END;
   }
 
   QueryResult _executeInsert(InsertStmt stmt) {
+    db._assertWritable('INSERT');
     if (stmt.multiValues != null && stmt.multiValues!.length > 1) {
       if (!db.catalog.hasPrivilege(currentUser, stmt.tableName, 'insert')) {
         throw Exception(
@@ -3522,6 +3750,7 @@ END;
           !schema.isForeign &&
           schema.policies.isEmpty &&
           !schema.columnCheckExpressions.any((e) => e != null) &&
+          !schema.columnNotNull.any((b) => b) &&
           (schema.partitionChildren.isEmpty || schema.partitionByColumn == null) &&
           !stmt.isReplace &&
           stmt.updateAssignments == null &&
@@ -3719,58 +3948,99 @@ END;
 
     var tableName = schema.name.toLowerCase();
 
-    if (stmt.values.length != schema.columnNames.length) {
-      throw Exception(
-        "Column count mismatch. Expected ${schema.columnNames.length} values, found ${stmt.values.length}.",
-      );
-    }
-
-    final len = stmt.values.length;
-    if (_reusedInsertRowValues == null ||
-        _reusedInsertRowValues!.length != len) {
-      _reusedInsertRowValues = List<DbValue>.filled(len, const DbNull(), growable: true);
-    }
-    final rowValues = _reusedInsertRowValues!;
-    List<int>? placeholderIndices;
-    if (_insertPlaceholderIndicesCache.containsKey(stmt)) {
-      placeholderIndices = _insertPlaceholderIndicesCache[stmt];
-    } else {
-      bool isAllPlaceholders = true;
-      final list = <int>[];
-      for (final expr in stmt.values) {
-        if (expr is PlaceholderExpr && expr.index != null) {
-          list.add(expr.index!);
-        } else {
-          isAllPlaceholders = false;
-          break;
+    final List<DbValue> rowValues;
+    if (stmt.columnNames != null) {
+      final colMap = stmt.columnNames!.map((c) {
+        final idx = schema.columnNamesLower.indexOf(c.toLowerCase());
+        if (idx == -1) {
+          throw Exception("Column '$c' not found in table '$tableName'.");
         }
+        return idx;
+      }).toList();
+      if (stmt.values.length != colMap.length) {
+        throw Exception(
+          "Column count mismatch. Expected ${colMap.length} values, found ${stmt.values.length}.",
+        );
       }
-      placeholderIndices = isAllPlaceholders ? list : null;
-      _insertPlaceholderIndicesCache[stmt] = placeholderIndices;
-    }
-
-    if (placeholderIndices != null) {
-      final params = JitCompiler.currentParams;
-      if (params != null) {
-        for (int i = 0; i < len; i++) {
-          final paramIdx = placeholderIndices[i];
-          final val = paramIdx < params.length ? params[paramIdx] : DbNull();
-          final expectedType = schema.columnTypes[i];
-          rowValues[i] = _coerceDbValue(
-            val,
-            expectedType,
-            schema.columnNames[i],
+      rowValues = List<DbValue>.filled(schema.columnNames.length, const DbNull());
+      final closures = _insertClosuresCache.putIfAbsent(stmt, () {
+        return stmt.values.map((expr) => JitCompiler.compile(expr)).toList();
+      });
+      for (int i = 0; i < colMap.length; i++) {
+        final targetIdx = colMap[i];
+        final val = closures[i](_env);
+        rowValues[targetIdx] = _coerceDbValue(
+          val,
+          schema.columnTypes[targetIdx],
+          schema.columnNames[targetIdx],
+        );
+      }
+      for (int c = 0; c < schema.columnNames.length; c++) {
+        if (!colMap.contains(c) &&
+            c < schema.columnDefaultValues.length &&
+            schema.columnDefaultValues[c] != null) {
+          final defVal = JitCompiler.compile(schema.columnDefaultValues[c]!)(_env);
+          rowValues[c] = _coerceDbValue(
+            defVal,
+            schema.columnTypes[c],
+            schema.columnNames[c],
           );
         }
       }
     } else {
-      final closures = _insertClosuresCache.putIfAbsent(stmt, () {
-        return stmt.values.map((expr) => JitCompiler.compile(expr)).toList();
-      });
-      for (int i = 0; i < len; i++) {
-        final val = closures[i](_env);
-        final expectedType = schema.columnTypes[i];
-        rowValues[i] = _coerceDbValue(val, expectedType, schema.columnNames[i]);
+      if (stmt.values.length != schema.columnNames.length) {
+        throw Exception(
+          "Column count mismatch. Expected ${schema.columnNames.length} values, found ${stmt.values.length}.",
+        );
+      }
+
+      final len = stmt.values.length;
+      if (_reusedInsertRowValues == null ||
+          _reusedInsertRowValues!.length != len) {
+        _reusedInsertRowValues = List<DbValue>.filled(len, const DbNull(), growable: true);
+      }
+      rowValues = _reusedInsertRowValues!;
+      List<int>? placeholderIndices;
+      if (_insertPlaceholderIndicesCache.containsKey(stmt)) {
+        placeholderIndices = _insertPlaceholderIndicesCache[stmt];
+      } else {
+        bool isAllPlaceholders = true;
+        final list = <int>[];
+        for (final expr in stmt.values) {
+          if (expr is PlaceholderExpr && expr.index != null) {
+            list.add(expr.index!);
+          } else {
+            isAllPlaceholders = false;
+            break;
+          }
+        }
+        placeholderIndices = isAllPlaceholders ? list : null;
+        _insertPlaceholderIndicesCache[stmt] = placeholderIndices;
+      }
+
+      if (placeholderIndices != null) {
+        final params = JitCompiler.currentParams;
+        if (params != null) {
+          for (int i = 0; i < len; i++) {
+            final paramIdx = placeholderIndices[i];
+            final val = paramIdx < params.length ? params[paramIdx] : DbNull();
+            final expectedType = schema.columnTypes[i];
+            rowValues[i] = _coerceDbValue(
+              val,
+              expectedType,
+              schema.columnNames[i],
+            );
+          }
+        }
+      } else {
+        final closures = _insertClosuresCache.putIfAbsent(stmt, () {
+          return stmt.values.map((expr) => JitCompiler.compile(expr)).toList();
+        });
+        for (int i = 0; i < len; i++) {
+          final val = closures[i](_env);
+          final expectedType = schema.columnTypes[i];
+          rowValues[i] = _coerceDbValue(val, expectedType, schema.columnNames[i]);
+        }
       }
     }
 
@@ -3819,6 +4089,9 @@ END;
     for (final trig in beforeTriggers) {
       _executeTriggerSync(trig, schema, rowValues);
     }
+
+    // Enforce NOT NULL and CHECK constraints
+    _validateRowConstraints(schema, rowValues);
 
     // Enforce UNIQUE and PRIMARY KEY constraints
     if (schema.hasUniqueOrPrimaryKey) {
@@ -4241,31 +4514,50 @@ END;
     int recordPageId = 0;
     int recordSlotId = 0;
 
-    if (schema.isColumnar) {
-      final colTable = _colTableCache.putIfAbsent(
-        tableName,
-        () => ColumnTableFile(
-          cache: db.cache,
-          tableName: schema.name,
-          dbDirectory: db.directory,
-          schema: schema,
-        ),
-      );
-      colTable.insertSync(rowValues);
-    } else {
-      final rowTable = _rowTableCache.putIfAbsent(
-        tableName,
-        () => RowTableFile(
-          cache: db.cache,
-          tableName: schema.name,
-          dbDirectory: db.directory,
-        ),
-      );
+    final autoWal = db.cache.useWal &&
+        !db.cache.isTransactionActive &&
+        db.directory != ':memory:' &&
+        !identical(0, 0.0);
+    if (autoWal) {
+      db.cache.startDmlAutoCommitWal();
+    }
+    try {
+      if (schema.isColumnar) {
+        final colTable = _colTableCache.putIfAbsent(
+          tableName,
+          () => ColumnTableFile(
+            cache: db.cache,
+            tableName: schema.name,
+            dbDirectory: db.directory,
+            schema: schema,
+          ),
+        );
+        final logicalRow = colTable.insertSync(rowValues);
+        recordPageId = logicalRow >> 16;
+        recordSlotId = logicalRow & 0xFFFF;
+      } else {
+        final rowTable = _rowTableCache.putIfAbsent(
+          tableName,
+          () => RowTableFile(
+            cache: db.cache,
+            tableName: schema.name,
+            dbDirectory: db.directory,
+          ),
+        );
 
-      final currentTxId = db.cache.currentMvccTx?.txId ?? 0;
-      final pointer = rowTable.insertSync(rowValues, xmin: currentTxId);
-      recordPageId = pointer.pageId;
-      recordSlotId = pointer.slotId;
+        final currentTxId = db.cache.currentMvccTx?.txId ?? 0;
+        final pointer = rowTable.insertSync(rowValues, xmin: currentTxId);
+        recordPageId = pointer.pageId;
+        recordSlotId = pointer.slotId;
+      }
+      if (autoWal) {
+        db.cache.commitTransaction();
+      }
+    } catch (_) {
+      if (autoWal) {
+        db.cache.rollbackTransactionSync(db.catalog);
+      }
+      rethrow;
     }
 
     // Update table statistics
@@ -4312,7 +4604,11 @@ END;
           final val = rowValues[cIdx];
           if (val is DbText) {
             final ftsFile = '${db.directory}/${idx.name.toLowerCase()}.fts';
-            final fts = FtsIndex(indexPath: ftsFile);
+            final fts = FtsIndex(
+              indexPath: ftsFile,
+              encryptionKey: db.cache.encryptionKey,
+              authKey: db.cache.authKey,
+            );
             fts.initSync();
             fts.addDocumentSync(val.value, recordPageId, recordSlotId);
           }
@@ -4325,7 +4621,11 @@ END;
           final val = rowValues[cIdx];
           if (val is DbText) {
             final trgmFile = '${db.directory}/${idx.name.toLowerCase()}.trgm';
-            final trgm = TrigramIndex(indexPath: trgmFile);
+            final trgm = TrigramIndex(
+              indexPath: trgmFile,
+              encryptionKey: db.cache.encryptionKey,
+              authKey: db.cache.authKey,
+            );
             trgm.initSync();
             trgm.addDocumentSync(val.value, recordPageId, recordSlotId);
           }
@@ -4342,7 +4642,12 @@ END;
           if (val is DbVector) {
             final indexFile =
                 '${db.directory}/${idx.name.toLowerCase()}.ivf_flat';
-            final ivf = IvfFlatIndex(indexPath: indexFile, autoSave: false);
+            final ivf = IvfFlatIndex(
+              indexPath: indexFile,
+              autoSave: false,
+              encryptionKey: db.cache.encryptionKey,
+              authKey: db.cache.authKey,
+            );
             ivf.initSync();
             ivf.insertSync(val, recordPageId, recordSlotId);
             ivf.saveSync();
@@ -4357,7 +4662,12 @@ END;
           if (val is DbVector) {
             final indexFile = '${db.directory}/${idx.name.toLowerCase()}.hnsw';
             final hnsw = _hnswCache.putIfAbsent(indexFile, () {
-              final h = HnswIndex(indexPath: indexFile, autoSave: false);
+              final h = HnswIndex(
+                indexPath: indexFile,
+                autoSave: false,
+                encryptionKey: db.cache.encryptionKey,
+                authKey: db.cache.authKey,
+              );
               h.initSync();
               return h;
             });
@@ -4797,6 +5107,7 @@ END;
     }
     final isConstrainedCol = schema.columnPrimaryKey[colIndex] ||
         schema.columnUnique[colIndex] ||
+        (colIndex < schema.columnNotNull.length && schema.columnNotNull[colIndex]) ||
         schema.columnReferencesTable[colIndex] != null;
     final isLiteralExpr = stmt.valueExpr is LiteralExpr;
     final canFastAutoCommit = !wasTxActive &&
@@ -4898,7 +5209,12 @@ END;
           }
 
           final canInPlace = !wasTxActive || xmin == currentTxId;
-          if (canInPlace && isLiteralExpr && !hasTriggers && precomputedCellBytes != null) {
+          if (canInPlace &&
+              isLiteralExpr &&
+              !hasTriggers &&
+              !hasCheckExpr &&
+              !isConstrainedCol &&
+              precomputedCellBytes != null) {
             final count = data.getUint16(oldOffset + 12);
             if (colIndex < count) {
               final relOffset = data.getUint16(oldOffset + 14 + colIndex * 2);
@@ -5028,11 +5344,23 @@ END;
           }
 
           final newRowValues = List<DbValue>.from(rowValues);
+          while (newRowValues.length < schema.columnNames.length) {
+            final idx = newRowValues.length;
+            final defExpr = idx < schema.columnDefaultValues.length
+                ? schema.columnDefaultValues[idx]
+                : null;
+            newRowValues.add(
+              defExpr != null
+                  ? JitCompiler.compile(defExpr)(_env)
+                  : const DbNull(),
+            );
+          }
           newRowValues[colIndex] = coercedVal;
 
           for (final trig in beforeUpdTriggers) {
             _executeTriggerSync(trig, schema, newRowValues);
           }
+          _validateRowConstraints(schema, newRowValues);
 
           final newLen = RecordSerializer.serializeMvccRowDirect(
             sharedTempBuffer,
@@ -5335,6 +5663,17 @@ END;
 
         // Construct new row values
         final newRowValues = List<DbValue>.from(target.rowValues);
+        while (newRowValues.length < schema.columnNames.length) {
+          final idx = newRowValues.length;
+          final defExpr = idx < schema.columnDefaultValues.length
+              ? schema.columnDefaultValues[idx]
+              : null;
+          newRowValues.add(
+            defExpr != null
+                ? JitCompiler.compile(defExpr)(_env)
+                : const DbNull(),
+          );
+        }
         newRowValues[colIndex] = coercedVal;
 
         // Execute BEFORE UPDATE triggers
@@ -5346,6 +5685,7 @@ END;
         for (final trig in beforeUpdTriggers) {
           _executeTriggerSync(trig, schema, newRowValues);
         }
+        _validateRowConstraints(schema, newRowValues);
 
         // Serialize new record directly into shared buffer (zero-allocation)
         final newLen = RecordSerializer.serializeMvccRowDirect(
@@ -6017,6 +6357,7 @@ END;
     }
 
     // Volcano execution
+    db.planner.activeEnvNames = _env.keys.toSet();
     final planNode = _selectPlanCache.putIfAbsent(
       stmt,
       () => db.planner.planSelect(stmt),
@@ -6501,7 +6842,12 @@ END;
 
     if (method == 'ivf' || method == 'ivfflat') {
       final indexFile = '${db.directory}/$indexName.ivf_flat';
-      final ivf = IvfFlatIndex(indexPath: indexFile, autoSave: false);
+      final ivf = IvfFlatIndex(
+        indexPath: indexFile,
+        autoSave: false,
+        encryptionKey: db.cache.encryptionKey,
+        authKey: db.cache.authKey,
+      );
       final colIdx = colIndexes.isNotEmpty ? colIndexes[0] : 0;
       if (schema.isColumnar) {
         final colTable = ColumnTableFile(
@@ -6512,6 +6858,7 @@ END;
         );
         final colFilePath = colTable.getColumnFilePath(colIdx);
         final pageCount = db.cache.getActualPageCountSync(colFilePath);
+        int logicalRow = 0;
         for (int pageId = 0; pageId < pageCount; pageId++) {
           final page = db.cache.pinPageSync(colFilePath, pageId);
           final byteData = page.byteData;
@@ -6521,8 +6868,9 @@ END;
             if (recBytes != null) {
               final data = ByteData.sublistView(recBytes);
               final val = DbValue.fromBytes(data, 0, recBytes.length);
-              if (val is DbVector) ivf.insertSync(val, pageId, slotId);
+              if (val is DbVector) ivf.insertSync(val, logicalRow >> 16, logicalRow & 0xFFFF);
             }
+            logicalRow++;
           }
           db.cache.unpinPageSync(colFilePath, pageId, isDirty: false);
         }
@@ -6537,7 +6885,12 @@ END;
 
     if (stmt.usingMethod == 'hnsw') {
       final indexFile = '${db.directory}/$indexName.hnsw';
-      final hnsw = HnswIndex(indexPath: indexFile, autoSave: false);
+      final hnsw = HnswIndex(
+        indexPath: indexFile,
+        autoSave: false,
+        encryptionKey: db.cache.encryptionKey,
+        authKey: db.cache.authKey,
+      );
       final colIdx = colIndexes[0];
 
       if (schema.isColumnar) {
@@ -6549,6 +6902,7 @@ END;
         );
         final colFilePath = colTable.getColumnFilePath(colIdx);
         final pageCount = db.cache.getActualPageCountSync(colFilePath);
+        int logicalRow = 0;
         for (int pageId = 0; pageId < pageCount; pageId++) {
           final page = db.cache.pinPageSync(colFilePath, pageId);
           final byteData = page.byteData;
@@ -6563,9 +6917,10 @@ END;
               final data = ByteData.sublistView(recBytes);
               final val = DbValue.fromBytes(data, 0, recBytes.length);
               if (val is DbVector) {
-                hnsw.insertSync(val, pageId, slotId);
+                hnsw.insertSync(val, logicalRow >> 16, logicalRow & 0xFFFF);
               }
             }
+            logicalRow++;
           }
           db.cache.unpinPageSync(colFilePath, pageId, isDirty: false);
         }
@@ -6609,7 +6964,12 @@ END;
 
     if (stmt.usingMethod?.toLowerCase() == 'trigram') {
       final indexFile = '${db.directory}/$indexName.trgm';
-      final trgm = TrigramIndex(indexPath: indexFile, autoSave: false);
+      final trgm = TrigramIndex(
+        indexPath: indexFile,
+        autoSave: false,
+        encryptionKey: db.cache.encryptionKey,
+        authKey: db.cache.authKey,
+      );
       final colIdx = colIndexes.isNotEmpty ? colIndexes[0] : 0;
       final rowTable = _rowTableCache.putIfAbsent(
         tableName,
@@ -7266,7 +7626,7 @@ END;
       () => JitCompiler.compile(stmt.condition),
     );
     final cond = condFn(_env);
-    if (cond is DbInt && cond.value == 1) {
+    if ((cond is DbInt && cond.value == 1) || (cond is DbBool && cond.value)) {
       for (final s in stmt.thenBranch) {
         final res = _executeNodeSync(s);
         if (res is Future) {
@@ -7284,7 +7644,8 @@ END;
         () => JitCompiler.compile(branch.condition),
       );
       final elsifCond = elsifCondFn(_env);
-      if (elsifCond is DbInt && elsifCond.value == 1) {
+      if ((elsifCond is DbInt && elsifCond.value == 1) ||
+          (elsifCond is DbBool && elsifCond.value)) {
         for (final s in branch.body) {
           final res = _executeNodeSync(s);
           if (res is Future) {
@@ -7316,7 +7677,7 @@ END;
     );
     while (true) {
       final cond = condFn(_env);
-      if (cond is DbInt && cond.value == 1) {
+      if ((cond is DbInt && cond.value == 1) || (cond is DbBool && cond.value)) {
         for (final s in stmt.body) {
           final res = _executeNodeSync(s);
           if (res is Future) {
@@ -7713,6 +8074,162 @@ END;
     }
     return QueryResult(columns: [], rows: [], message: 'FOR loop executed.');
   }
+  void _validateRowConstraints(TableSchema schema, List<DbValue> rowValues) {
+    for (int i = 0; i < schema.columnNames.length && i < rowValues.length; i++) {
+      final isNotNull =
+          i < schema.columnNotNull.length && schema.columnNotNull[i];
+      if (isNotNull && rowValues[i] is DbNull) {
+        throw Exception(
+          "NOT NULL constraint violation: column '${schema.columnNames[i]}' cannot be NULL.",
+        );
+      }
+    }
+
+    bool hasCheck = false;
+    for (final e in schema.columnCheckExpressions) {
+      if (e != null) {
+        hasCheck = true;
+        break;
+      }
+    }
+    if (hasCheck) {
+      final rowMap = <String, DbValue>{};
+      for (int c = 0; c < schema.columnNames.length && c < rowValues.length; c++) {
+        rowMap[schema.columnNames[c]] = rowValues[c];
+        rowMap['${schema.name}.${schema.columnNames[c]}'] = rowValues[c];
+      }
+      for (int i = 0; i < schema.columnCheckExpressions.length; i++) {
+        final checkExpr = schema.columnCheckExpressions[i];
+        if (checkExpr == null) continue;
+        final res = JitCompiler.compile(checkExpr)(rowMap);
+        final failed = (res is DbBool && !res.value) ||
+            (res is DbInt && res.value == 0) ||
+            (res is DbDouble && res.value == 0.0);
+        if (failed) {
+          throw Exception(
+            "CHECK constraint violation on column '${schema.columnNames[i]}': ${exprToSqlString(checkExpr)}.",
+          );
+        }
+      }
+    }
+  }
+
+  QueryResult _executeCreateView(CreateViewStmt stmt) {
+    final vName = stmt.viewName.toLowerCase();
+    final alreadyExists = stmt.isMaterialized
+        ? db.catalog.hasMaterializedView(vName)
+        : db.catalog.hasView(vName);
+    if (alreadyExists) {
+      if (stmt.ifNotExists) {
+        return QueryResult(
+          columns: [],
+          rows: [],
+          message: "View '${stmt.viewName}' already exists.",
+        );
+      }
+      if (!stmt.orReplace) {
+        throw Exception("View '${stmt.viewName}' already exists.");
+      }
+    }
+
+    final result = _executeSelect(stmt.selectStmt) as QueryResult;
+
+    if (stmt.isMaterialized) {
+      final backingTable = '_mv_$vName';
+      if (db.catalog.hasTable(backingTable)) {
+        _executeDropTable(DropTableStmt(backingTable, ifExists: true));
+      }
+      final colDefs = <ColumnDef>[];
+      for (int i = 0; i < result.columns.length; i++) {
+        final colName = result.columns[i].contains('.')
+            ? result.columns[i].split('.').last
+            : result.columns[i];
+        DataType inferred = DataType.text;
+        if (result.rows.isNotEmpty && i < result.rows.first.length) {
+          final sample = result.rows.first[i];
+          if (sample is DbInt) inferred = DataType.integer;
+          else if (sample is DbDouble) inferred = DataType.double;
+          else if (sample is DbBool) inferred = DataType.boolean;
+          else if (sample is DbVector) inferred = DataType.vector;
+          else if (sample is DbJson) inferred = DataType.json;
+          else if (sample is DbBlob) inferred = DataType.blob;
+          else if (sample is DbUuid) inferred = DataType.uuid;
+          else if (sample is DbDateTime) inferred = DataType.datetime;
+          else if (sample is DbDecimal) inferred = DataType.decimal;
+        }
+        colDefs.add(ColumnDef(colName, inferred));
+      }
+      _executeCreateTable(CreateTableStmt(backingTable, colDefs));
+      if (result.rows.isNotEmpty) {
+        final rowTable = RowTableFile(
+          cache: db.cache,
+          tableName: backingTable,
+          dbDirectory: db.directory,
+        );
+        rowTable.insertBatchSync(result.rows, generatePointers: false);
+        db.catalog.getOrCreateStats(backingTable).rowCount = result.rows.length;
+      }
+      db.catalog.addMaterializedView(vName, stmt.selectSql);
+      return QueryResult(
+        columns: [],
+        rows: [],
+        message: "Materialized view '${stmt.viewName}' created successfully (${result.rows.length} rows).",
+      );
+    } else {
+      db.catalog.addView(vName, stmt.selectSql);
+      return QueryResult(
+        columns: [],
+        rows: [],
+        message: "View '${stmt.viewName}' created successfully.",
+      );
+    }
+  }
+
+  QueryResult _executeDropView(DropViewStmt stmt) {
+    final vName = stmt.viewName.toLowerCase();
+    if (stmt.isMaterialized) {
+      if (!db.catalog.hasMaterializedView(vName)) {
+        if (stmt.ifExists) {
+          return QueryResult(columns: [], rows: [], message: "Materialized view '${stmt.viewName}' does not exist.");
+        }
+        throw Exception("Materialized view '${stmt.viewName}' does not exist.");
+      }
+      final backingTable = '_mv_$vName';
+      if (db.catalog.hasTable(backingTable)) {
+        _executeDropTable(DropTableStmt(backingTable, ifExists: true));
+      }
+      db.catalog.removeMaterializedView(vName);
+      return QueryResult(columns: [], rows: [], message: "Materialized view '${stmt.viewName}' dropped.");
+    } else {
+      if (!db.catalog.hasView(vName)) {
+        if (stmt.ifExists) {
+          return QueryResult(columns: [], rows: [], message: "View '${stmt.viewName}' does not exist.");
+        }
+        throw Exception("View '${stmt.viewName}' does not exist.");
+      }
+      db.catalog.removeView(vName);
+      return QueryResult(columns: [], rows: [], message: "View '${stmt.viewName}' dropped.");
+    }
+  }
+
+  QueryResult _executeRefreshMaterializedView(RefreshMaterializedViewStmt stmt) {
+    final vName = stmt.viewName.toLowerCase();
+    final sql = db.catalog.getMaterializedViewSql(vName);
+    if (sql == null) {
+      throw Exception("Materialized view '${stmt.viewName}' does not exist.");
+    }
+    final selectStmt = Parser(Lexer(sql).tokenize()).parseScript().first as SelectStmt;
+    return _executeCreateView(
+      CreateViewStmt(
+        viewName: stmt.viewName,
+        selectStmt: selectStmt,
+        selectSql: sql,
+        isMaterialized: true,
+        orReplace: true,
+      ),
+    );
+  }
+
   QueryResult _executeDropTable(DropTableStmt stmt) {
     final cleanName = _cleanTableName(stmt.tableName);
     if (!db.catalog.hasTable(cleanName)) {

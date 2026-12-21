@@ -10,6 +10,7 @@ import 'package:ultsql/src/engine/executor/interpreter.dart';
 void main() {
   test('PgWireServer handles SSLRequest and extended protocol', () async {
     final db = Database(':memory:');
+    await db.init();
     final server = PgWireServer(db, port: 5434);
     await server.start();
 

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import '../executor/interpreter.dart';
+import '../executor/value.dart';
 
 class _KVEntry {
   final dynamic value;
@@ -80,14 +81,10 @@ class KVStore {
     final now = DateTime.now().millisecondsSinceEpoch;
     final expiresAt = (ttl != null) ? (now + ttl.inMilliseconds) : 0;
 
-    _hotCache[key] = _KVEntry(value: value, expiresAt: expiresAt);
-
     final (rawVal, typeCode) = _serialize(value);
-    final interpreter = Interpreter(db);
-
-    await interpreter.executeScript(
-      "REPLACE INTO $tableName VALUES ('${_escapeSql(key)}', '${_escapeSql(rawVal)}', $expiresAt, $typeCode);",
-    );
+    final stmt = db.prepare('REPLACE INTO $tableName VALUES (?, ?, ?, ?);');
+    stmt.executeSync([DbText(key), DbText(rawVal), DbInt(expiresAt), DbInt(typeCode)]);
+    _hotCache[key] = _KVEntry(value: value, expiresAt: expiresAt);
   }
 
   /// Retrieves the value for [key], or `null` if not found or expired.
@@ -113,12 +110,9 @@ class KVStore {
   /// Deletes [key] from the store. Returns `true` if key was present.
   Future<bool> delete(String key) async {
     await _ensureInitialized();
-    final removed = _hotCache.remove(key) != null;
-    final interpreter = Interpreter(db);
-    await interpreter.executeScript(
-      "DELETE FROM $tableName WHERE kv_key = '${_escapeSql(key)}';",
-    );
-    return removed;
+    final stmt = db.prepare('DELETE FROM $tableName WHERE kv_key = ?;');
+    stmt.executeSync([DbText(key)]);
+    return _hotCache.remove(key) != null;
   }
 
   /// Atomically increments a numeric value by [amount] (default 1).
@@ -161,11 +155,13 @@ class KVStore {
     final rows = List<List<dynamic>>.filled(entries.length, const []);
     int idx = 0;
     for (final e in entries.entries) {
-      _hotCache[e.key] = _KVEntry(value: e.value, expiresAt: expiresAt);
       final (rawVal, typeCode) = _serialize(e.value);
       rows[idx++] = [e.key, rawVal, expiresAt, typeCode];
     }
     db.turboInsertBatchSync(tableName, rows);
+    for (final e in entries.entries) {
+      _hotCache[e.key] = _KVEntry(value: e.value, expiresAt: expiresAt);
+    }
   }
 
   /// Returns all active keys, optionally filtered by a glob wildcard [pattern].
@@ -185,9 +181,9 @@ class KVStore {
   /// Clears all key-value entries.
   Future<void> clear() async {
     await _ensureInitialized();
-    _hotCache.clear();
     final interpreter = Interpreter(db);
     await interpreter.executeScript('DELETE FROM $tableName;');
+    _hotCache.clear();
   }
 
   /// Cleans up any expired entries from memory and disk.
@@ -252,6 +248,4 @@ class KVStore {
         return raw;
     }
   }
-
-  String _escapeSql(String s) => s.replaceAll("'", "''");
 }

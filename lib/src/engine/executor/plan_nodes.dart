@@ -23,13 +23,13 @@ abstract class PlanNode {
 }
 
 // Expression Evaluator Helper (Standard Fallback)
-bool matchLike(String str, String pattern) {
+bool matchLike(String str, String pattern, {bool caseSensitive = false}) {
   final escaped = RegExp.escape(pattern)
       .replaceAll(r'\%', '%')
       .replaceAll(r'\_', '_')
       .replaceAll('%', '.*')
       .replaceAll('_', '.');
-  final regex = RegExp('^$escaped\$', caseSensitive: false);
+  final regex = RegExp('^$escaped\$', caseSensitive: caseSensitive);
   return regex.hasMatch(str);
 }
 
@@ -41,6 +41,19 @@ DbValue evaluateExpression(Expression expr, Map<String, DbValue> rowContext) {
   for (final key in rowContext.keys) {
     if (key.toLowerCase() == sqlStr.toLowerCase()) {
       return rowContext[key]!;
+    }
+  }
+
+  if (expr is ExistsExpr) {
+    final active = JitCompiler.activeInterpreter;
+    if (active == null) return expr.negated ? DbInt.one : DbInt.zero;
+    SubqueryContext.push(rowContext);
+    try {
+      final res = active.executeNodeSync(expr.selectStmt);
+      final hasRows = res != null && res.rows is List && (res.rows as List).isNotEmpty;
+      return (hasRows != expr.negated) ? DbInt.one : DbInt.zero;
+    } finally {
+      SubqueryContext.pop();
     }
   }
 
@@ -238,7 +251,11 @@ DbValue evaluateExpression(Expression expr, Map<String, DbValue> rowContext) {
         return DbInt(leftVal.compareTo(rightVal) >= 0 ? 1 : 0);
       case 'like':
         return DbInt(
-          matchLike(leftVal.toString(), rightVal.toString()) ? 1 : 0,
+          matchLike(leftVal.toString(), rightVal.toString(), caseSensitive: true) ? 1 : 0,
+        );
+      case 'ilike':
+        return DbInt(
+          matchLike(leftVal.toString(), rightVal.toString(), caseSensitive: false) ? 1 : 0,
         );
       case 'in':
         if (rightVal is DbList) {
@@ -253,20 +270,28 @@ DbValue evaluateExpression(Expression expr, Map<String, DbValue> rowContext) {
         } else {
           return DbInt(leftVal.compareTo(rightVal) == 0 ? 1 : 0);
         }
+      case 'is':
+        return DbBool(leftVal is DbNull);
+      case 'is not':
+        return DbBool(leftVal is! DbNull);
       case 'and':
         final leftTrue =
             (leftVal is DbInt && leftVal.value == 1) ||
+            (leftVal is DbBool && leftVal.value) ||
             (leftVal is DbDouble && leftVal.value > 0.0);
         final rightTrue =
             (rightVal is DbInt && rightVal.value == 1) ||
+            (rightVal is DbBool && rightVal.value) ||
             (rightVal is DbDouble && rightVal.value > 0.0);
         return DbInt(leftTrue && rightTrue ? 1 : 0);
       case 'or':
         final leftTrue =
             (leftVal is DbInt && leftVal.value == 1) ||
+            (leftVal is DbBool && leftVal.value) ||
             (leftVal is DbDouble && leftVal.value > 0.0);
         final rightTrue =
             (rightVal is DbInt && rightVal.value == 1) ||
+            (rightVal is DbBool && rightVal.value) ||
             (rightVal is DbDouble && rightVal.value > 0.0);
         return DbInt(leftTrue || rightTrue ? 1 : 0);
       default:
@@ -2017,6 +2042,7 @@ class GroupByNode extends PlanNode {
             counts[i]++;
           } else if (type == 3) {
             sums[i] += numericVal;
+            counts[i]++;
           } else if (type == 4) {
             sums[i] += numericVal;
             counts[i]++;
@@ -2036,7 +2062,9 @@ class GroupByNode extends PlanNode {
       if (type == 1 || type == 2) {
         row[alias] = DbInt(counts[i]);
       } else if (type == 3) {
-        row[alias] = aggColIsDouble[i] == 1 ? DbDouble(sums[i]) : DbInt(sums[i].toInt());
+        row[alias] = counts[i] > 0
+            ? (aggColIsDouble[i] == 1 ? DbDouble(sums[i]) : DbInt(sums[i].toInt()))
+            : DbNull();
       } else if (type == 4) {
         final c = counts[i];
         row[alias] = c > 0 ? DbDouble(sums[i] / c) : DbNull();
@@ -2251,10 +2279,14 @@ class GroupByNode extends PlanNode {
         if (type == 1 || type == 2) {
           resultRow[alias] = DbInt(counts[i]);
         } else if (type == 3) {
-          final isDouble = sumsIsDouble[i] == 1;
-          resultRow[alias] = isDouble
-              ? DbDouble(sums[i])
-              : DbInt(sums[i].toInt());
+          if (counts[i] == 0) {
+            resultRow[alias] = DbNull();
+          } else {
+            final isDouble = sumsIsDouble[i] == 1;
+            resultRow[alias] = isDouble
+                ? DbDouble(sums[i])
+                : DbInt(sums[i].toInt());
+          }
         } else if (type == 4) {
           final count = avgCounts[i];
           resultRow[alias] = count > 0
@@ -2274,7 +2306,9 @@ class GroupByNode extends PlanNode {
           : null;
       if (jitHaving != null) {
         final pass = jitHaving(resultRow);
-        if (pass is DbInt && pass.value == 0 || pass is DbNull) {
+        if ((pass is DbInt && pass.value == 0) ||
+            (pass is DbBool && !pass.value) ||
+            pass is DbNull) {
           _aggregatedRows = [];
           return;
         }
@@ -2487,7 +2521,8 @@ class GroupByNode extends PlanNode {
         final projectedRow = state.finalize(len, aggTypes, aliases);
         if (jitHaving != null) {
           final pass = jitHaving(projectedRow);
-          if (pass is DbInt && pass.value == 0) continue;
+          if ((pass is DbInt && pass.value == 0) ||
+              (pass is DbBool && !pass.value)) continue;
           if (pass is DbNull) continue;
         }
         _aggregatedRows!.add(projectedRow);
@@ -2568,7 +2603,8 @@ class GroupByNode extends PlanNode {
 
       if (jitHaving != null) {
         final pass = jitHaving(projectedRow);
-        if (pass is DbInt && pass.value == 0) {
+        if ((pass is DbInt && pass.value == 0) ||
+            (pass is DbBool && !pass.value)) {
           continue;
         } else if (pass is DbNull) {
           continue;
@@ -2866,6 +2902,7 @@ class NestedLoopJoinNode extends PlanNode {
         final condVal = _jitCond(mergedRow);
         final isTrue =
             (condVal is DbInt && condVal.value == 1) ||
+            (condVal is DbBool && condVal.value) ||
             (condVal is DbDouble && condVal.value > 0.0);
         if (isTrue) {
           _matchedCurrentLeft = true;
@@ -2905,13 +2942,23 @@ class SortNode extends PlanNode {
   final PlanNode child;
   final Expression orderByExpr;
   final bool ascending;
+  final List<OrderBy> additional;
   late final JitClosure _jitOrderBy;
+  late final List<(JitClosure, bool)> _jitAdditional;
 
   final List<Map<String, DbValue>> _sortedRows = [];
   int _cursor = 0;
 
-  SortNode(this.child, this.orderByExpr, this.ascending) {
+  SortNode(
+    this.child,
+    this.orderByExpr,
+    this.ascending, {
+    this.additional = const [],
+  }) {
     _jitOrderBy = JitCompiler.compile(orderByExpr);
+    _jitAdditional = additional
+        .map((o) => (JitCompiler.compile(o.expr), o.ascending))
+        .toList();
   }
 
   @override
@@ -2927,12 +2974,17 @@ class SortNode extends PlanNode {
       _sortedRows.add(Map<String, DbValue>.of(row));
     }
 
-    // Sort
+    // Sort with optional multi-column tie-breakers
     _sortedRows.sort((a, b) {
       final valA = _jitOrderBy(a);
       final valB = _jitOrderBy(b);
       final comp = valA.compareTo(valB);
-      return ascending ? comp : -comp;
+      if (comp != 0) return ascending ? comp : -comp;
+      for (final (jit, asc) in _jitAdditional) {
+        final c = jit(a).compareTo(jit(b));
+        if (c != 0) return asc ? c : -c;
+      }
+      return 0;
     });
   }
 
@@ -3088,6 +3140,86 @@ class WindowNode extends PlanNode {
           }
           _resultRows!.add(row);
         }
+      } else if (fnName == 'sum' ||
+          fnName == 'avg' ||
+          fnName == 'min' ||
+          fnName == 'max' ||
+          fnName == 'count') {
+        final isStar = windowExpr.arguments.isEmpty ||
+            (windowExpr.arguments.first is VariableExpr &&
+                (windowExpr.arguments.first as VariableExpr).path.first == '*');
+        final argJit = !isStar
+            ? JitCompiler.compile(windowExpr.arguments.first)
+            : null;
+        final orderJit = orderBy != null
+            ? JitCompiler.compile(orderBy.expr)
+            : null;
+
+        DbValue computeFrameAgg(List<Map<String, DbValue>> frame) {
+          if (fnName == 'count') {
+            if (isStar) return DbInt(frame.length);
+            int cnt = 0;
+            for (final r in frame) {
+              if (argJit!(r) is! DbNull) cnt++;
+            }
+            return DbInt(cnt);
+          }
+          if (fnName == 'sum' || fnName == 'avg') {
+            double total = 0.0;
+            int cnt = 0;
+            bool hasDouble = false;
+            for (final r in frame) {
+              final v = argJit!(r);
+              if (v is DbInt) {
+                total += v.value;
+                cnt++;
+              } else if (v is DbDouble) {
+                total += v.value;
+                hasDouble = true;
+                cnt++;
+              }
+            }
+            if (cnt == 0) return const DbNull();
+            if (fnName == 'avg') return DbDouble(total / cnt);
+            return hasDouble ? DbDouble(total) : DbInt(total.toInt());
+          }
+          if (fnName == 'min' || fnName == 'max') {
+            DbValue? best;
+            for (final r in frame) {
+              final v = argJit!(r);
+              if (v is DbNull) continue;
+              if (best == null ||
+                  (fnName == 'min'
+                      ? v.compareTo(best) < 0
+                      : v.compareTo(best) > 0)) {
+                best = v;
+              }
+            }
+            return best ?? const DbNull();
+          }
+          return const DbNull();
+        }
+
+        if (orderJit == null) {
+          final aggVal = computeFrameAgg(partitionRows);
+          for (int i = 0; i < partitionRows.length; i++) {
+            final row = Map<String, DbValue>.of(partitionRows[i]);
+            row[colName] = aggVal;
+            _resultRows!.add(row);
+          }
+        } else {
+          final orderVals = partitionRows.map((r) => orderJit(r)).toList();
+          for (int i = 0; i < partitionRows.length; i++) {
+            int frameEnd = i;
+            while (frameEnd + 1 < partitionRows.length &&
+                orderVals[frameEnd + 1].compareTo(orderVals[i]) == 0) {
+              frameEnd++;
+            }
+            final row = Map<String, DbValue>.of(partitionRows[i]);
+            row[colName] = computeFrameAgg(partitionRows.sublist(0, frameEnd + 1));
+            _resultRows!.add(row);
+          }
+        }
       } else {
         for (int i = 0; i < partitionRows.length; i++) {
           final row = Map<String, DbValue>.of(partitionRows[i]);
@@ -3160,7 +3292,11 @@ class FtsScanNode extends PlanNode {
     }
     final indexPath =
         '$dbDirectory/${idxSchema?.name.toLowerCase() ?? "fts_${tableName}_$columnName"}.fts';
-    final ftsIndex = FtsIndex(indexPath: indexPath);
+    final ftsIndex = FtsIndex(
+      indexPath: indexPath,
+      encryptionKey: cache.encryptionKey,
+      authKey: cache.authKey,
+    );
     ftsIndex.initSync();
 
     final cleanQuery = searchQuery.replaceAll("'", "").replaceAll('"', "");
@@ -3276,7 +3412,11 @@ class TrigramScanNode extends PlanNode {
     }
     final indexPath =
         '$dbDirectory/${idxSchema?.name.toLowerCase() ?? "trgm_${tableName}_$columnName"}.trgm';
-    final trgmIndex = TrigramIndex(indexPath: indexPath);
+    final trgmIndex = TrigramIndex(
+      indexPath: indexPath,
+      encryptionKey: cache.encryptionKey,
+      authKey: cache.authKey,
+    );
     trgmIndex.initSync();
 
     final cleanPattern = pattern.replaceAll("'", "").replaceAll('"', '');
@@ -4014,6 +4154,8 @@ class HnswScanNode extends PlanNode {
 
   List<HnswNode>? _results;
   int _cursor = 0;
+  ColumnTableFile? _colTable;
+  List<List<int>>? _colPrefixCounts;
 
   HnswScanNode({
     required this.tableFile,
@@ -4025,46 +4167,46 @@ class HnswScanNode extends PlanNode {
     this.filterCondition,
   });
 
+  Map<String, DbValue>? _readColumnarRow(int pageId, int slotId) {
+    final colTable = _colTable!;
+    final prefixes = _colPrefixCounts!;
+    final logicalRow = (pageId << 16) | (slotId & 0xFFFF);
+    final map = <String, DbValue>{};
+    for (int i = 0; i < schema.columnNames.length; i++) {
+      final val = colTable.readValueAtLogicalIndexSync(i, prefixes[i], logicalRow);
+      if (val == null) return null;
+      final colName = schema.columnNames[i];
+      map['${schema.name}.$colName'] = val;
+      map[colName] = val;
+    }
+    return map;
+  }
+
   @override
   void open() {
     index.initSync();
+    if (schema.isColumnar) {
+      _colTable = ColumnTableFile(
+        cache: tableFile.cache,
+        tableName: schema.name,
+        dbDirectory: tableFile.dbDirectory,
+        schema: schema,
+      );
+      _colPrefixCounts = List.generate(
+        schema.columnNames.length,
+        (i) => _colTable!.buildPagePrefixCountsSync(i),
+      );
+    }
     bool Function(int pageId, int slotId)? filterPredicate;
     if (filterCondition != null) {
       final jitFilter = JitCompiler.compile(filterCondition!);
       filterPredicate = (int pageId, int slotId) {
-        final map = <String, DbValue>{};
+        Map<String, DbValue>? map;
         if (schema.isColumnar) {
-          final colTable = ColumnTableFile(
-            cache: tableFile.cache,
-            tableName: schema.name,
-            dbDirectory: tableFile.dbDirectory,
-            schema: schema,
-          );
-          for (int i = 0; i < schema.columnNames.length; i++) {
-            final colFilePath = colTable.getColumnFilePath(i);
-            final pager = tableFile.cache.getOrCreatePager(colFilePath);
-            if (pageId >= pager.getPageCountSync()) {
-              return false;
-            }
-            final page = tableFile.cache.pinPageSync(colFilePath, pageId);
-            try {
-              final recBytes = SlottedPageHelper.getRecord(page, slotId);
-              if (recBytes != null) {
-                final data = ByteData.sublistView(recBytes);
-                final val = DbValue.fromBytes(data, 0, recBytes.length);
-                final colName = schema.columnNames[i];
-                map['${schema.name}.$colName'] = val;
-                map[colName] = val;
-              }
-            } finally {
-              tableFile.cache.unpinPageSync(
-                colFilePath,
-                pageId,
-                isDirty: false,
-              );
-            }
-          }
+          map = _readColumnarRow(pageId, slotId);
+          if (map == null) return false;
         } else {
+          map = <String, DbValue>{};
           final page = tableFile.cache.pinPageSync(tableFile.filePath, pageId);
           try {
             final recBytes = SlottedPageHelper.getRecord(page, slotId);
@@ -4089,6 +4231,7 @@ class HnswScanNode extends PlanNode {
         }
         final res = jitFilter(map);
         return (res is DbInt && res.value == 1) ||
+            (res is DbBool && res.value) ||
             (res is DbDouble && res.value > 0.0);
       };
     }
@@ -4113,33 +4256,13 @@ class HnswScanNode extends PlanNode {
   Map<String, DbValue>? next() {
     if (_results == null || _cursor >= _results!.length) return null;
     final node = _results![_cursor++];
-    final map = <String, DbValue>{};
 
     if (schema.isColumnar) {
-      final colTable = ColumnTableFile(
-        cache: tableFile.cache,
-        tableName: schema.name,
-        dbDirectory: tableFile.dbDirectory,
-        schema: schema,
-      );
-      for (int i = 0; i < schema.columnNames.length; i++) {
-        final colFilePath = colTable.getColumnFilePath(i);
-        final pager = tableFile.cache.getOrCreatePager(colFilePath);
-        if (node.pageId >= pager.getPageCountSync()) {
-          return next();
-        }
-        final page = tableFile.cache.pinPageSync(colFilePath, node.pageId);
-        final recBytes = SlottedPageHelper.getRecord(page, node.slotId);
-        if (recBytes != null) {
-          final data = ByteData.sublistView(recBytes);
-          final val = DbValue.fromBytes(data, 0, recBytes.length);
-          final colName = schema.columnNames[i];
-          map['${schema.name}.$colName'] = val;
-          map[colName] = val;
-        }
-        tableFile.cache.unpinPageSync(colFilePath, node.pageId, isDirty: false);
-      }
+      final map = _readColumnarRow(node.pageId, node.slotId);
+      if (map == null) return next();
+      return map;
     } else {
+      final map = <String, DbValue>{};
       final page = tableFile.cache.pinPageSync(tableFile.filePath, node.pageId);
       final recBytes = SlottedPageHelper.getRecord(page, node.slotId);
       if (recBytes == null) {
@@ -4163,8 +4286,8 @@ class HnswScanNode extends PlanNode {
         node.pageId,
         isDirty: false,
       );
+      return map;
     }
-    return map;
   }
 
   @override
@@ -4194,6 +4317,8 @@ class IvfFlatScanNode extends PlanNode {
 
   List<IvfFlatNode>? _results;
   int _cursor = 0;
+  ColumnTableFile? _colTable;
+  List<List<int>>? _colPrefixCounts;
 
   IvfFlatScanNode({
     required this.tableFile,
@@ -4205,46 +4330,46 @@ class IvfFlatScanNode extends PlanNode {
     this.filterCondition,
   });
 
+  Map<String, DbValue>? _readColumnarRow(int pageId, int slotId) {
+    final colTable = _colTable!;
+    final prefixes = _colPrefixCounts!;
+    final logicalRow = (pageId << 16) | (slotId & 0xFFFF);
+    final map = <String, DbValue>{};
+    for (int i = 0; i < schema.columnNames.length; i++) {
+      final val = colTable.readValueAtLogicalIndexSync(i, prefixes[i], logicalRow);
+      if (val == null) return null;
+      final colName = schema.columnNames[i];
+      map['${schema.name}.$colName'] = val;
+      map[colName] = val;
+    }
+    return map;
+  }
+
   @override
   void open() {
     index.initSync();
+    if (schema.isColumnar) {
+      _colTable = ColumnTableFile(
+        cache: tableFile.cache,
+        tableName: schema.name,
+        dbDirectory: tableFile.dbDirectory,
+        schema: schema,
+      );
+      _colPrefixCounts = List.generate(
+        schema.columnNames.length,
+        (i) => _colTable!.buildPagePrefixCountsSync(i),
+      );
+    }
     bool Function(int pageId, int slotId)? filterPredicate;
     if (filterCondition != null) {
       final jitFilter = JitCompiler.compile(filterCondition!);
       filterPredicate = (int pageId, int slotId) {
-        final map = <String, DbValue>{};
+        Map<String, DbValue>? map;
         if (schema.isColumnar) {
-          final colTable = ColumnTableFile(
-            cache: tableFile.cache,
-            tableName: schema.name,
-            dbDirectory: tableFile.dbDirectory,
-            schema: schema,
-          );
-          for (int i = 0; i < schema.columnNames.length; i++) {
-            final colFilePath = colTable.getColumnFilePath(i);
-            final pager = tableFile.cache.getOrCreatePager(colFilePath);
-            if (pageId >= pager.getPageCountSync()) {
-              return false;
-            }
-            final page = tableFile.cache.pinPageSync(colFilePath, pageId);
-            try {
-              final recBytes = SlottedPageHelper.getRecord(page, slotId);
-              if (recBytes != null) {
-                final data = ByteData.sublistView(recBytes);
-                final val = DbValue.fromBytes(data, 0, recBytes.length);
-                final colName = schema.columnNames[i];
-                map['${schema.name}.$colName'] = val;
-                map[colName] = val;
-              }
-            } finally {
-              tableFile.cache.unpinPageSync(
-                colFilePath,
-                pageId,
-                isDirty: false,
-              );
-            }
-          }
+          map = _readColumnarRow(pageId, slotId);
+          if (map == null) return false;
         } else {
+          map = <String, DbValue>{};
           final page = tableFile.cache.pinPageSync(tableFile.filePath, pageId);
           try {
             final recBytes = SlottedPageHelper.getRecord(page, slotId);
@@ -4269,6 +4394,7 @@ class IvfFlatScanNode extends PlanNode {
         }
         final res = jitFilter(map);
         return (res is DbInt && res.value == 1) ||
+            (res is DbBool && res.value) ||
             (res is DbDouble && res.value > 0.0);
       };
     }
@@ -4293,33 +4419,13 @@ class IvfFlatScanNode extends PlanNode {
   Map<String, DbValue>? next() {
     if (_results == null || _cursor >= _results!.length) return null;
     final node = _results![_cursor++];
-    final map = <String, DbValue>{};
 
     if (schema.isColumnar) {
-      final colTable = ColumnTableFile(
-        cache: tableFile.cache,
-        tableName: schema.name,
-        dbDirectory: tableFile.dbDirectory,
-        schema: schema,
-      );
-      for (int i = 0; i < schema.columnNames.length; i++) {
-        final colFilePath = colTable.getColumnFilePath(i);
-        final pager = tableFile.cache.getOrCreatePager(colFilePath);
-        if (node.pageId >= pager.getPageCountSync()) {
-          return next();
-        }
-        final page = tableFile.cache.pinPageSync(colFilePath, node.pageId);
-        final recBytes = SlottedPageHelper.getRecord(page, node.slotId);
-        if (recBytes != null) {
-          final data = ByteData.sublistView(recBytes);
-          final val = DbValue.fromBytes(data, 0, recBytes.length);
-          final colName = schema.columnNames[i];
-          map['${schema.name}.$colName'] = val;
-          map[colName] = val;
-        }
-        tableFile.cache.unpinPageSync(colFilePath, node.pageId, isDirty: false);
-      }
+      final map = _readColumnarRow(node.pageId, node.slotId);
+      if (map == null) return next();
+      return map;
     } else {
+      final map = <String, DbValue>{};
       final page = tableFile.cache.pinPageSync(tableFile.filePath, node.pageId);
       final recBytes = SlottedPageHelper.getRecord(page, node.slotId);
       if (recBytes == null) {
@@ -4343,8 +4449,8 @@ class IvfFlatScanNode extends PlanNode {
         node.pageId,
         isDirty: false,
       );
+      return map;
     }
-    return map;
   }
 
   @override
