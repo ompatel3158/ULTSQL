@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.0.33
+
+- **SQL Correctness, Storage Durability, Crypto & Server Hardening**:
+  - **SQL Parser, Planner & Executor**:
+    - Fixed `UPDATE` after `ALTER TABLE ADD COLUMN` by padding rows with column defaults or `NULL`.
+    - Passed and enforced `NOT NULL`, `DEFAULT`, and `CHECK` constraints across `CREATE TABLE`, partial-column `INSERT`, and both full-scan and indexed literal fast-path `UPDATE` paths; persisted `columnNotNull` and `columnMaskedWith` in `catalog.db`.
+    - Split case-sensitive `LIKE` from case-insensitive `ILIKE`, added `NOT` operator support, and implemented full multi-column `ORDER BY` tie-breakers (`OrderBy.additional`, `SortNode`, sorting before `ProjectNode` when not referencing aliases, and projection pushdown variable collection).
+    - Fixed `FULL [OUTER] JOIN` keyword matching and excluded `INNER`/`CROSS` from implicit `FROM` table aliases so `CROSS JOIN` works without `ON`.
+    - Added `EXISTS` / `NOT EXISTS` subquery support via `SubqueryContext`, implemented `SUM`/`AVG`/`MIN`/`MAX`/`COUNT` window frames in `WindowNode`, and fixed empty `SUM()` returning `NULL` and `IS NULL`/`IS NOT NULL` returning `DbBool`.
+    - Wired `CREATE VIEW`, `DROP [MATERIALIZED] VIEW`, `CREATE MATERIALIZED VIEW`, and `REFRESH MATERIALIZED VIEW` end-to-end (including `_parsePlSqlStatement()` dispatch).
+    - Enforced strict unknown-column errors in single-table `SELECT` and bounded `Interpreter._astCache`.
+  - **Storage, TOAST & Columnar Vector Search**:
+    - Added TOAST overflow tag `13` for `DbBlob` values exceeding 1024 bytes with bounds/cycle validation in `ToastManager`.
+    - Hardened `CompressedColumnStore` RLE/dictionary decoders and `ParquetEngine` metadata validation (including `data: []` with `num_rows > 0`).
+    - Fixed `HnswScanNode`/`IvfFlatScanNode` columnar `(pageId, slotId)` mapping using logical row indices with O(log P) prefix-count binary search, enabled `PreparedStatement.executeBatchSync` on columnar/vector tables, and cached column-0 row counts in `PageCache` to eliminate O(N²) single-row insert scans.
+  - **Cryptography, WAL Durability & Crash Safety**:
+    - Added per-write random 16-byte IVs (`.iv` sidecar) with domain-separated subkeys, strict 32-byte AES-256 key validation and wiping, and a `ULTPGJ1\0` pending-page journal (`.pgj`) to prevent `.iv`/`.db` crash mismatches.
+    - Upgraded `security.meta` (v2 with full-metadata HMAC and PBKDF2 iteration floor), `catalog.db` (`ULTCAT2\0` authenticated envelope), `ZkCryptoEnclave` (`v2:` AES-256-CTR + HMAC-SHA256 blind index), and encrypted auxiliary indexes (`.hnsw`, `.ivf_flat`, `.fts`, `.trgm`, `mv_registry.json`) with `ULTENV2\0`.
+    - Added lightweight auto-commit WAL logging for single-row `INSERT`, `walFile.flushSync()` on commit, encrypted WAL frames (types `6`/`7`) with per-write random IVs, strict truncated-trailer CRC validation, and `currentTx` reset on `COMMIT_TX`.
+  - **Read-Only, NoSQL, CLI/MCP, REST & PGWire**:
+    - Exported and enforced `DatabaseReadOnlyException` across `INSERT` (bulk, batch, prepared, and single-row), `UPDATE`, `DELETE`, DDL fast-paths, and `Catalog.save()`; parameterized `KVStore.set`/`delete` and `Collection.deleteOne`/`deleteMany` and moved `_hotCache` mutations after DB writes succeed.
+    - Fixed `ultsql_mcp_server.dart` hanging/exiting `-1` on stdin EOF (now exits `0`), added identifier/metric allowlists, opt-in `--db-root` containment, and `whereClause` token validation.
+    - Fixed `RestServer.start(port: 0)` returning `0`, added `POST /<table>/batch`, optional Bearer `authToken`, allow-listed CORS (disabled by default), `SecurityContext` TLS, bounded draining returning HTTP `413` cleanly, HTTP `400` on malformed JSON, and `Content-Type: application/json` (`415`) on `POST /query`.
+    - Fixed `PgWireServer` unhandled `SocketException` (errno `10053`) crashes on abrupt peer disconnects by running socket creation inside `runZonedGuarded`, flushing `'E'` before close, serializing `_processBuffer()`, adding optional password auth, and fixing `SSLRequest` `'S'`/`'N'` negotiation.
+    - Updated `test/storage_slotted_specialist_defects_test.dart` (wide non-TOASTable row), `test/pg_wire_extended_test.dart` (`await db.init()`), and `test/out_of_process_crash_test.dart` (cold-start timeouts).
+  - **Cross-Platform Packaging**:
+    - Synchronized `v1.0.33` across Dart/Flutter, CLI/MCP, Python, Node.js (including all 5 `@ultsql/*` platform packages), Rust crate, and website.
+
 ## 1.0.32
 
 - **Campaign 2 & 3 Adversarial Hardening (19 Critical & High Defects Resolved)**:

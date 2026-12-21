@@ -1,6 +1,6 @@
 {
   "name": "@ultsql/linux-arm64",
-  "version": "1.0.29",
+  "version": "1.0.33",
   "description": "Linux arm64 native binary for the UltSQL database engine.",
   "license": "FSL-1.1-MIT",
   "repository": {
