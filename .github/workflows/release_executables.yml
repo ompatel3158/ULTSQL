@@ -187,7 +187,7 @@ jobs:
           for dir in bindings/nodejs/npm/*; do
             if [ -d "$dir" ] && ([ -f "$dir/bin/ultsql" ] || [ -f "$dir/bin/ultsql.exe" ]); then
               echo "Publishing $dir..."
-              npm publish "$dir" --access public || echo "Notice: $dir already published or NPM_TOKEN pending."
+              npm publish "./$dir" --access public || echo "Notice: $dir already published or NPM_TOKEN pending."
             else
               echo "Skipping $dir (no binary staged)"
             fi
@@ -197,4 +197,4 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          npm publish bindings/nodejs --access public || echo "Notice: main package already published or NPM_TOKEN pending."
+          npm publish ./bindings/nodejs --access public || echo "Notice: main package already published or NPM_TOKEN pending."
