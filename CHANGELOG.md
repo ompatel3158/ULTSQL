@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.0.34
+
+- **Production Hardening, Binary Indexes, SCRAM-SHA-256, RBAC & Operations**:
+  - **Storage, Binary Indexes, WAL & Backup**:
+    - Replaced JSON persistence for `.hnsw`, `.ivf_flat`, `.fts`, and `.trgm` with compact binary formats (`ULTHNSW1`/`ULTHNSW2`, `ULTIVF1\0`, `ULTFTS1\0`, `ULTTRI1\0`) wrapped in `ULTENV2\0` when encrypted, with legacy JSON read fallback.
+    - Switched `HnswIndex._searchLayer` to binary min/max heaps, added strict header sanity caps (`maxNodes`, `maxDim`, `maxLevels`, `maxNeighborsPerLevel`), rethrew `FormatException` in `HnswIndex.initSync()`, and added persisted tombstone deletion (`markDeleted`) + `compact()`.
+      - Benchmark impact (`vector_hnsw_build_2k_768d`): **608–642 ms** (down from 1,175 ms), **6.39 MB** (down from 29.60 MB), save **11–14 ms** (down from 410 ms), Recall@10 **0.926**. `tier_spec_test.dart` 10k@768d dropped from **65.5 s** to **~10.1 s**.
+    - Added shared `WalFrameReader.readAll` (frame types 1–7 with strict CRC32/truncation validation) in `wal_recovery.dart`, exported it from `lib/ultsql.dart`, and fixed `test/tier_spec_test.dart` replication parsing.
+    - Added `checkpointWalSync()` and a 256 KB auto-checkpoint threshold in `PageCache` (`wal.log` stays `0 B` after checkpoint; note `audit.log` hash-chain entries add ~240 B/write when `enableAuditLogging: true`, set `false` if ultra-compact disk usage is preferred).
+    - Fixed B+Tree string hash-collision false positives via exact equality verification in `planner.dart` and `PreparedStatement._executePointLookup`.
+    - Added `Database.rebuildIndexesForTableSync()`, sidecar cleanup/renaming in `DROP COLUMN`, and WAL before-image logging + secondary-index rebuilds in `autovacuum.dart`.
+    - Hardened `DatabaseBackupManager` with active-DB WAL checkpointing, `.staging` crash-safe swap/rollback, path-containment enforcement, mandatory `backup_manifest.json` verification (unless `allowUnverified: true`), and `verifyBackup()`.
+  - **Authentication, RBAC, Audit Chain & Network Servers**:
+    - Added PBKDF2-HMAC-SHA256 user accounts persisted in `catalog.db`, `CREATE/ALTER/DROP USER`, `SET USER ... WITH PASSWORD ...`, `requireAuth` mode, strict admin checks on `GRANT`/`REVOKE`/`SET ENGINE_OPTION`/user DDL, and blocked unauthenticated escalation to `'admin'`.
+    - Upgraded `AuditLogger` to SHA-256 / HMAC-SHA256 hash chaining (`PREV:` / `HASH:`, keyed via derived subkey on encrypted DBs), added `logSecurityEvent()` and `AuditLogger.verifyChain()`, added `auditSelectQueries`, `slowQueryThresholdMs` / `onSlowQuery`, and redacted `PreparedStatement` audit logging.
+    - Made `RestServer` and `PgWireServer` fail closed without credentials (explicit `allowInsecureNoAuth: true` opt-in for local dev/tests).
+    - Hardened `RestServer`: required `Content-Type: application/json` (`415` even when omitted) on `POST /query` and `/sql`, added concurrency caps, request timeouts, per-IP rate limiting (`429`), authenticated Prometheus `GET /metrics`, and moved early `OPTIONS`/`401` returns inside `try/finally` so `_activeRequests` never leaks.
+    - Upgraded `PgWireServer`: implemented RFC 5802/7677 SCRAM-SHA-256 with precomputed `StoredKey`/`ServerKey` caching (~1 ms vs ~150 ms/handshake), Extended Query `Parse`/`Bind`/`Describe`/`Execute`/`Close` with `$1`/`$2` rewriting, binary/text param decoding, binary result format encoding, `maxRows` suspension, typed PostgreSQL OIDs, `CommandComplete` tags (`INSERT 0 n`, `UPDATE n`, `DELETE n`, etc.), `SET`/`SHOW`/`information_schema.tables`/`pg_catalog.pg_tables` compat queries, connection limits, and idle timeouts.
+  - **MCP, CLI/SDK Secrets, Synchronous C FFI & Distributed Nodes**:
+    - Hardened `bin/ultsql_mcp_server.dart` with `Lexer`+`Parser` AST `whereClause` validation (supporting unary `NOT <expr>`, rejecting unbalanced parens, joins, subqueries, `GROUP BY`/`HAVING`/`ORDER BY`/`LIMIT`/`OFFSET`) and defaulted `--db-root` to `Directory.current.path` unless `--allow-any-path` is passed.
+    - Hardened `bin/ultsql_server.dart` (default host `127.0.0.1`), `bin/ultsql_cli.dart` (fail-closed `.pgwire` without `ULTSQL_PG_PASSWORD`, `ULTSQL_PASSPHRASE`/`ULTSQL_AUTH_TOKEN`/`--password-stdin`), and Node.js/Python SDKs (pass secrets/random Bearer tokens via env instead of argv `--password`).
+    - Redesigned `lib/src/engine/ffi/c_api.dart` to a synchronous non-throwing C ABI (`ultsql_open_c`, `ultsql_exec_c`, `ultsql_step_c`, `ultsql_column_*_c`, `ultsql_last_error_c`, `ultsql_free_string_c`, `ultsql_finalize_c`, `ultsql_close_c`) backed by `Database.initSync()`/`closeSync()` and `Interpreter.executeScriptSync()`, and synced `bindings/cpp/ultsql.h`.
+    - Hardened `RaftClusterNode`, `P2pSyncNode`, and `ReplicationMaster`/`ReplicationReplica` with durable persistence, HMAC-SHA256 signing/verification, `WalFrameReader` frame 1/2/3/4/6/7 support, O(pageSize) encrypted replication writes, and peer-failure handling.
+  - **Tests & CI**:
+    - Added `test/production_hardening_test.dart` (17 tests) and included it in `.github/workflows/test.yml`.
+    - Updated `dcl_test.dart`, `engine_toggles_cbo_tls_test.dart`, `database_locking_test.dart`, `universal_bindings_test.dart`, `every_device_every_way_test.dart`, `pg_wire_*_test.dart`, `phase_3_4_5_all_features_test.dart`, `public_batch_frontdoor_test.dart`, `specialist_protocols_spatial_compression_test.dart`, and `tier_spec_test.dart`.
+  - **Cross-Platform Packaging**:
+    - Synchronized `v1.0.34` across Dart/Flutter, CLI/MCP, Python, Node.js (including all 5 `@ultsql/*` platform packages), Rust crate, and website.
+
 ## 1.0.33
 
 - **SQL Correctness, Storage Durability, Crypto & Server Hardening**:
