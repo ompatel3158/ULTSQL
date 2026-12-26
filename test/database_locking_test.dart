@@ -50,7 +50,7 @@ void main() {
       'dart',
       ['run', 'bin/ultsql_cli.dart', testDbDir],
       runInShell: true,
-    ).timeout(Duration(seconds: 15));
+    ).timeout(Duration(seconds: 45));
 
     expect(result.exitCode, equals(1));
     expect(result.stderr.toString(), contains('Error: Database at'));

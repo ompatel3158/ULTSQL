@@ -1020,7 +1020,39 @@ class PageCache {
     final crc = Crc32.compute(crcInput.takeBytes());
     final crcBytes = ByteData(4)..setUint32(0, crc, Endian.big);
     builder.add(crcBytes.buffer.asUint8List());
-    _walFile!.writeFromSync(builder.takeBytes());
+    final walBytes = builder.takeBytes();
+    _walFile!.writeFromSync(walBytes);
+    _walBytesSinceCheckpoint += walBytes.length;
+  }
+
+  int _walBytesSinceCheckpoint = 0;
+  static const int _walAutoCheckpointBytes = 256 * 1024; // 256 KB
+
+  /// Flushes all dirty pages to disk and truncates `wal.log` when no transaction is active.
+  void checkpointWalSync() {
+    if (_txState != null) return;
+    flushAllSync();
+    _walBytesSinceCheckpoint = 0;
+    if (_walFile != null) {
+      try {
+        _walFile!.setPositionSync(0);
+        _walFile!.truncateSync(0);
+        _walFile!.flushSync();
+      } catch (_) {}
+    } else if (useWal &&
+        dbDirectory != null &&
+        dbDirectory != ':memory:' &&
+        !identical(0, 0.0)) {
+      final walFile = File('$dbDirectory/wal.log');
+      if (walFile.existsSync() && walFile.lengthSync() > 0) {
+        try {
+          final raf = walFile.openSync(mode: FileMode.write);
+          raf.truncateSync(0);
+          raf.flushSync();
+          raf.closeSync();
+        } catch (_) {}
+      }
+    }
   }
 
   void _ensureWalOpenSync() {
@@ -1079,7 +1111,9 @@ class PageCache {
       // No extra payload
     }
 
-    _walFile!.writeFromSync(builder.takeBytes());
+    final walBytes = builder.takeBytes();
+    _walFile!.writeFromSync(walBytes);
+    _walBytesSinceCheckpoint += walBytes.length;
   }
 
   void _writePageToWalBeforeWriteSync(PageKey key, Uint8List afterData) {
@@ -1543,8 +1577,10 @@ class PageCache {
           walBuilder.addByte(3); // COMMIT_TX
           _ensureWalOpenSync();
           if (_walFile != null) {
-            _walFile!.writeFromSync(walBuilder.takeBytes());
+            final walBytes = walBuilder.takeBytes();
+            _walFile!.writeFromSync(walBytes);
             _walFile!.flushSync();
+            _walBytesSinceCheckpoint += walBytes.length;
           }
         }
       }
@@ -1553,12 +1589,9 @@ class PageCache {
 
     if (!useWal || dbDirectory == null || dbDirectory == ':memory:' || identical(0, 0.0)) {
       flushAllSync();
-    } else if (_dirtyPages.length >= 1000) {
-      flushAllSync();
-      try {
-        _walFile?.setPositionSync(0);
-        _walFile?.truncateSync(0);
-      } catch (_) {}
+    } else if (_dirtyPages.length >= 1000 ||
+        _walBytesSinceCheckpoint >= _walAutoCheckpointBytes) {
+      checkpointWalSync();
     }
   }
 
@@ -1616,6 +1649,7 @@ class PageCache {
 
     flushAllSync();
     _txState = null;
+    _walBytesSinceCheckpoint = 0;
 
     if (_walFile != null) {
       try {

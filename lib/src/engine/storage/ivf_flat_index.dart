@@ -69,12 +69,179 @@ class IvfFlatIndex {
     this.authKey,
   });
 
+  static const List<int> _binMagic = [
+    0x55, 0x4c, 0x54, 0x49, 0x56, 0x46, 0x31, 0x00, // 'ULTIVF1\0'
+  ];
+
+  static int _metricToCode(String m) {
+    switch (m.toLowerCase()) {
+      case 'cosine':
+        return 1;
+      case 'dot':
+        return 2;
+      default:
+        return 0;
+    }
+  }
+
+  static String _codeToMetric(int code) {
+    switch (code) {
+      case 1:
+        return 'cosine';
+      case 2:
+        return 'dot';
+      default:
+        return 'euclidean';
+    }
+  }
+
+  static bool _hasMagic(Uint8List bytes) {
+    if (bytes.length < 8) return false;
+    for (int i = 0; i < 8; i++) {
+      if (bytes[i] != _binMagic[i]) return false;
+    }
+    return true;
+  }
+
+  Uint8List _encodeBinary() {
+    final dim = expectedDimensions ?? 0;
+    int totalBucketNodes = 0;
+    for (final list in buckets.values) {
+      totalBucketNodes += list.length;
+    }
+    // Header: 8 magic + 1 metric + 4 numCentroids + 4 nprobe + 4 dim + 4 centCount + 4 bucketCount + 4 tempCount = 33B
+    final size = 33 +
+        centroids.length * dim * 4 +
+        buckets.length * 8 +
+        totalBucketNodes * (6 + dim * 4) +
+        _tempNodes.length * (6 + dim * 4);
+    final out = Uint8List(size);
+    out.setRange(0, 8, _binMagic);
+    final bd = ByteData.sublistView(out);
+    bd.setUint8(8, _metricToCode(metric));
+    bd.setUint32(9, numCentroids, Endian.little);
+    bd.setUint32(13, nprobe, Endian.little);
+    bd.setUint32(17, dim, Endian.little);
+    bd.setUint32(21, centroids.length, Endian.little);
+    bd.setUint32(25, buckets.length, Endian.little);
+    bd.setUint32(29, _tempNodes.length, Endian.little);
+    int pos = 33;
+    void writeVec(DbVector v) {
+      final list = v.value;
+      for (int d = 0; d < dim; d++) {
+        bd.setFloat32(pos, d < list.length ? list[d] : 0.0, Endian.little);
+        pos += 4;
+      }
+    }
+    for (final c in centroids) {
+      writeVec(c);
+    }
+    buckets.forEach((bId, list) {
+      bd.setUint32(pos, bId, Endian.little);
+      pos += 4;
+      bd.setUint32(pos, list.length, Endian.little);
+      pos += 4;
+      for (final n in list) {
+        bd.setUint32(pos, n.pageId, Endian.little);
+        pos += 4;
+        bd.setUint16(pos, n.slotId, Endian.little);
+        pos += 2;
+        writeVec(n.vector);
+      }
+    });
+    for (final n in _tempNodes) {
+      bd.setUint32(pos, n.pageId, Endian.little);
+      pos += 4;
+      bd.setUint16(pos, n.slotId, Endian.little);
+      pos += 2;
+      writeVec(n.vector);
+    }
+    return out;
+  }
+
+  void _decodePayload(Uint8List plain) {
+    if (_hasMagic(plain)) {
+      if (plain.length < 33) {
+        throw const FormatException('Corrupted IVF-Flat binary header.');
+      }
+      final bd = ByteData.sublistView(plain);
+      metric = _codeToMetric(bd.getUint8(8));
+      numCentroids = bd.getUint32(9, Endian.little);
+      nprobe = bd.getUint32(13, Endian.little);
+      final dim = bd.getUint32(17, Endian.little);
+      final centCount = bd.getUint32(21, Endian.little);
+      final bucketCount = bd.getUint32(25, Endian.little);
+      final tempCount = bd.getUint32(29, Endian.little);
+      int pos = 33;
+      DbVector readVec() {
+        final v = List<double>.generate(dim, (_) {
+          final f = bd.getFloat32(pos, Endian.little);
+          pos += 4;
+          return f;
+        }, growable: false);
+        return DbVector(v);
+      }
+      centroids.clear();
+      for (int i = 0; i < centCount; i++) {
+        centroids.add(readVec());
+      }
+      buckets.clear();
+      for (int b = 0; b < bucketCount; b++) {
+        final bId = bd.getUint32(pos, Endian.little);
+        pos += 4;
+        final nCount = bd.getUint32(pos, Endian.little);
+        pos += 4;
+        final list = <IvfFlatNode>[];
+        for (int j = 0; j < nCount; j++) {
+          final pid = bd.getUint32(pos, Endian.little);
+          pos += 4;
+          final sid = bd.getUint16(pos, Endian.little);
+          pos += 2;
+          list.add(IvfFlatNode(vector: readVec(), pageId: pid, slotId: sid));
+        }
+        buckets[bId] = list;
+      }
+      _tempNodes.clear();
+      for (int j = 0; j < tempCount; j++) {
+        final pid = bd.getUint32(pos, Endian.little);
+        pos += 4;
+        final sid = bd.getUint16(pos, Endian.little);
+        pos += 2;
+        _tempNodes.add(IvfFlatNode(vector: readVec(), pageId: pid, slotId: sid));
+      }
+      return;
+    }
+    final data = json.decode(utf8.decode(plain));
+    if (data['metric'] != null) metric = data['metric'];
+    if (data['numCentroids'] != null) numCentroids = data['numCentroids'];
+    if (data['nprobe'] != null) nprobe = data['nprobe'];
+    centroids.clear();
+    if (data['centroids'] != null) {
+      for (final c in data['centroids']) {
+        centroids.add(DbVector(List<double>.from(c)));
+      }
+    }
+    buckets.clear();
+    if (data['buckets'] != null) {
+      final bMap = data['buckets'] as Map<String, dynamic>;
+      bMap.forEach((key, val) {
+        final idx = int.parse(key);
+        buckets[idx] = (val as List).map((n) => IvfFlatNode.fromJson(n)).toList();
+      });
+    }
+    _tempNodes.clear();
+    if (data['tempNodes'] != null) {
+      for (final n in data['tempNodes']) {
+        _tempNodes.add(IvfFlatNode.fromJson(n));
+      }
+    }
+  }
+
   void initSync() {
     if (indexPath.startsWith(':memory:') || identical(0, 0.0)) return;
     final file = File(indexPath);
     if (file.existsSync()) {
       final rawBytes = file.readAsBytesSync();
-      dynamic data;
       if (encryptionKey != null && authKey != null) {
         final plain = CryptoSecurity.decryptEnvelopeBytes(
           rawBytes,
@@ -83,48 +250,12 @@ class IvfFlatIndex {
           'aux:ivf_flat',
           filePath: indexPath,
         );
-        data = json.decode(utf8.decode(plain));
-      } else {
-        try {
-          data = json.decode(utf8.decode(rawBytes));
-        } catch (_) {
-          return;
-        }
+        _decodePayload(plain);
+        return;
       }
       try {
-
-        if (data['metric'] != null) metric = data['metric'];
-        if (data['numCentroids'] != null) numCentroids = data['numCentroids'];
-        if (data['nprobe'] != null) nprobe = data['nprobe'];
-
-        centroids.clear();
-        if (data['centroids'] != null) {
-          for (final c in data['centroids']) {
-            centroids.add(DbVector(List<double>.from(c)));
-          }
-        }
-
-        buckets.clear();
-        if (data['buckets'] != null) {
-          final bMap = data['buckets'] as Map<String, dynamic>;
-          bMap.forEach((key, val) {
-            final idx = int.parse(key);
-            final nodeList = (val as List)
-                .map((n) => IvfFlatNode.fromJson(n))
-                .toList();
-            buckets[idx] = nodeList;
-          });
-        }
-
-        _tempNodes.clear();
-        if (data['tempNodes'] != null) {
-          for (final n in data['tempNodes']) {
-            _tempNodes.add(IvfFlatNode.fromJson(n));
-          }
-        }
-      } catch (_) {
-        // Fallback if file is empty/corrupt
-      }
+        _decodePayload(rawBytes);
+      } catch (_) {}
     }
   }
 
@@ -211,29 +342,29 @@ class IvfFlatIndex {
       file.parent.createSync(recursive: true);
     }
 
-    final data = {
-      'metric': metric,
-      'numCentroids': numCentroids,
-      'nprobe': nprobe,
-      'centroids': centroids.map((c) => c.value).toList(),
-      'buckets': buckets.map(
-        (key, val) =>
-            MapEntry(key.toString(), val.map((n) => n.toJson()).toList()),
-      ),
-      'tempNodes': _tempNodes.map((n) => n.toJson()).toList(),
-    };
-    final jsonBytes = Uint8List.fromList(utf8.encode(json.encode(data)));
+    final payload = _encodeBinary();
+    final tmpFile = File('$indexPath.tmp');
     if (encryptionKey != null && authKey != null) {
-      file.writeAsBytesSync(
+      tmpFile.writeAsBytesSync(
         CryptoSecurity.encryptEnvelopeBytes(
-          jsonBytes,
+          payload,
           encryptionKey!,
           authKey!,
           'aux:ivf_flat',
         ),
+        flush: true,
       );
     } else {
-      file.writeAsBytesSync(jsonBytes);
+      tmpFile.writeAsBytesSync(payload, flush: true);
+    }
+    try {
+      if (file.existsSync()) file.deleteSync();
+      tmpFile.renameSync(indexPath);
+    } catch (_) {
+      file.writeAsBytesSync(tmpFile.readAsBytesSync(), flush: true);
+      try {
+        if (tmpFile.existsSync()) tmpFile.deleteSync();
+      } catch (_) {}
     }
   }
 

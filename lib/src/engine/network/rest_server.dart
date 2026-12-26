@@ -15,7 +15,20 @@ class RestServer {
   final List<String> allowedOrigins;
   final SecurityContext? securityContext;
   final int maxBodyBytes;
+  final bool allowInsecureNoAuth;
+  final int maxConcurrentRequests;
+  final Duration requestTimeout;
+  final int maxRequestsPerWindow;
+  final Duration rateLimitWindow;
+  final bool enableMetricsEndpoint;
   HttpServer? _server;
+
+  int _activeRequests = 0;
+  int _requestsTotal = 0;
+  int _errorsTotal = 0;
+  int _authFailuresTotal = 0;
+  int _rateLimitedTotal = 0;
+  final Map<String, ({int count, DateTime windowStart})> _rateCounters = {};
 
   static final RegExp _safeIdentRegex = RegExp(r'^[a-zA-Z_][a-zA-Z0-9_]*$');
 
@@ -27,12 +40,33 @@ class RestServer {
     this.allowedOrigins = const [],
     this.securityContext,
     this.maxBodyBytes = 10 * 1024 * 1024,
+    this.allowInsecureNoAuth = false,
+    this.maxConcurrentRequests = 128,
+    this.requestTimeout = const Duration(seconds: 30),
+    this.maxRequestsPerWindow = 1000,
+    this.rateLimitWindow = const Duration(seconds: 10),
+    this.enableMetricsEndpoint = true,
   });
 
   bool get isRunning => _server != null;
   int? get boundPort => _server?.port;
 
   Future<int> start({bool autoPort = true}) async {
+    final hasAuth = authToken != null && authToken!.isNotEmpty;
+    if (!hasAuth && !allowInsecureNoAuth) {
+      throw ArgumentError(
+        'RestServer requires authToken unless allowInsecureNoAuth: true is explicitly set.',
+      );
+    }
+    if (!hasAuth && allowInsecureNoAuth) {
+      stderr.writeln(
+        'WARNING: RestServer running without authentication (allowInsecureNoAuth=true). Do not expose outside localhost.',
+      );
+      db.auditLogger.logSecurityEvent(
+        'system',
+        'REST_START_INSECURE_NO_AUTH host=$host port=$port',
+      );
+    }
     if (port == 0) {
       _server = securityContext != null
           ? await HttpServer.bindSecure(host, 0, securityContext!)
@@ -102,62 +136,126 @@ class RestServer {
     );
   }
 
+  bool _checkRateLimit(HttpRequest request) {
+    if (maxRequestsPerWindow <= 0) return true;
+    final ip = request.connectionInfo?.remoteAddress.address ?? 'unknown';
+    final now = DateTime.now();
+    final cur = _rateCounters[ip];
+    if (cur == null || now.difference(cur.windowStart) >= rateLimitWindow) {
+      _rateCounters[ip] = (count: 1, windowStart: now);
+      if (_rateCounters.length > 4096) {
+        _rateCounters.removeWhere(
+          (_, v) => now.difference(v.windowStart) >= rateLimitWindow,
+        );
+      }
+      return true;
+    }
+    if (cur.count >= maxRequestsPerWindow) {
+      return false;
+    }
+    _rateCounters[ip] = (count: cur.count + 1, windowStart: cur.windowStart);
+    return true;
+  }
+
   void _handleRequest(HttpRequest request) async {
+    _requestsTotal++;
     final path = request.uri.path.trim();
     final method = request.method.toUpperCase();
 
-    // Restrict CORS strictly to configured origins (disabled by default).
-    final origin = request.headers.value('origin');
-    if (origin != null && allowedOrigins.contains(origin)) {
-      request.response.headers.add('Access-Control-Allow-Origin', origin);
-      request.response.headers.add('Vary', 'Origin');
-      request.response.headers.add(
-        'Access-Control-Allow-Methods',
-        'GET, POST, DELETE, OPTIONS',
-      );
-      request.response.headers.add(
-        'Access-Control-Allow-Headers',
-        'Content-Type, Authorization',
-      );
-    }
-
-    if (method == 'OPTIONS') {
-      request.response.statusCode = allowedOrigins.isNotEmpty
-          ? HttpStatus.ok
-          : HttpStatus.forbidden;
-      await request.response.close();
-      return;
-    }
-
-    if (!_isAuthorized(request)) {
-      request.response.statusCode = HttpStatus.unauthorized;
+    if (!_checkRateLimit(request)) {
+      _rateLimitedTotal++;
+      request.response.statusCode = HttpStatus.tooManyRequests;
       request.response.headers.contentType = ContentType.json;
-      request.response.write(jsonEncode({'error': 'Unauthorized'}));
+      request.response.write(jsonEncode({'error': 'Rate limit exceeded.'}));
       await request.response.close();
       return;
     }
 
-    final interpreter = Interpreter(db);
-
+    if (_activeRequests >= maxConcurrentRequests) {
+      _errorsTotal++;
+      request.response.statusCode = HttpStatus.serviceUnavailable;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(jsonEncode({'error': 'Server busy.'}));
+      await request.response.close();
+      return;
+    }
+    _activeRequests++;
     try {
+      // Restrict CORS strictly to configured origins (disabled by default).
+      final origin = request.headers.value('origin');
+      if (origin != null && allowedOrigins.contains(origin)) {
+        request.response.headers.add('Access-Control-Allow-Origin', origin);
+        request.response.headers.add('Vary', 'Origin');
+        request.response.headers.add(
+          'Access-Control-Allow-Methods',
+          'GET, POST, DELETE, OPTIONS',
+        );
+        request.response.headers.add(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization',
+        );
+      }
+
+      if (method == 'OPTIONS') {
+        request.response.statusCode = allowedOrigins.isNotEmpty
+            ? HttpStatus.ok
+            : HttpStatus.forbidden;
+        return;
+      }
+
+      if (!_isAuthorized(request)) {
+        _authFailuresTotal++;
+        db.auditLogger.logSecurityEvent(
+          'anonymous',
+          'REST_AUTH_FAILED method=$method path=$path',
+        );
+        request.response.statusCode = HttpStatus.unauthorized;
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(jsonEncode({'error': 'Unauthorized'}));
+        return;
+      }
+
+      final hasAuth = authToken != null && authToken!.isNotEmpty;
+      final sessionUser = hasAuth
+          ? 'admin'
+          : ((db.requireAuth || db.catalog.hasAnyUsers()) ? 'public' : 'admin');
+      final interpreter = Interpreter(db, initialUser: sessionUser);
+
+      if (enableMetricsEndpoint && path == '/metrics' && method == 'GET') {
+        request.response.headers.contentType = ContentType.parse(
+          'text/plain; version=0.0.4; charset=utf-8',
+        );
+        request.response.write(
+          '# TYPE ultsql_rest_requests_total counter\n'
+          'ultsql_rest_requests_total $_requestsTotal\n'
+          '# TYPE ultsql_rest_errors_total counter\n'
+          'ultsql_rest_errors_total $_errorsTotal\n'
+          '# TYPE ultsql_rest_auth_failures_total counter\n'
+          'ultsql_rest_auth_failures_total $_authFailuresTotal\n'
+          '# TYPE ultsql_rest_rate_limited_total counter\n'
+          'ultsql_rest_rate_limited_total $_rateLimitedTotal\n'
+          '# TYPE ultsql_rest_active_requests gauge\n'
+          'ultsql_rest_active_requests $_activeRequests\n',
+        );
+        return;
+      }
+
       if (path == '/openapi.json' && method == 'GET') {
         final openApiSpec = _generateOpenApiSpec();
         request.response.headers.contentType = ContentType.json;
         request.response.write(jsonEncode(openApiSpec));
-        await request.response.close();
         return;
       }
 
       if ((path == '/query' || path == '/sql') && method == 'POST') {
-        final content = await _readBodyBounded(request);
+        final content = await _readBodyBounded(request).timeout(requestTimeout);
         final contentType = request.headers.contentType?.mimeType.toLowerCase();
-        if (contentType != null && contentType != 'application/json') {
+        if (contentType != 'application/json') {
           request.response.statusCode = HttpStatus.unsupportedMediaType;
           request.response.headers.contentType = ContentType.json;
           request.response.write(
             jsonEncode({'error': 'Content-Type must be application/json.'}),
           );
-          await request.response.close();
           return;
         }
         String sql;
@@ -170,7 +268,7 @@ class RestServer {
           throw const FormatException('Expected JSON object with string "sql" or "query" field.');
         }
 
-        final res = await interpreter.executeScript(sql);
+        final res = await interpreter.executeScript(sql).timeout(requestTimeout);
         final jsonRows = res.rows
             .map((r) => r.map((v) => v.value).toList())
             .toList();
@@ -321,6 +419,11 @@ class RestServer {
       } else {
         request.response.statusCode = HttpStatus.methodNotAllowed;
       }
+    } on TimeoutException {
+      _errorsTotal++;
+      request.response.statusCode = HttpStatus.requestTimeout;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(jsonEncode({'error': 'Request timed out.'}));
     } on _PayloadTooLargeException catch (e) {
       request.response.statusCode = HttpStatus.requestEntityTooLarge;
       request.response.headers.contentType = ContentType.json;
@@ -330,10 +433,12 @@ class RestServer {
       request.response.headers.contentType = ContentType.json;
       request.response.write(jsonEncode({'error': 'Invalid JSON payload: ${e.message}'}));
     } catch (e) {
+      _errorsTotal++;
       request.response.statusCode = HttpStatus.internalServerError;
       request.response.headers.contentType = ContentType.json;
       request.response.write(jsonEncode({'error': e.toString()}));
     } finally {
+      _activeRequests--;
       await request.response.close();
     }
   }

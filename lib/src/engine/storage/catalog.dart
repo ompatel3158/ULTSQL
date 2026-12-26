@@ -539,6 +539,7 @@ class Catalog {
   final Map<String, TableStats> _stats = {};
   final Map<String, List<IndexSchema>> _tableIndexesCache = {};
   final Map<String, Map<String, List<String>>> _permissions = {};
+  final Map<String, Map<String, dynamic>> _users = {};
   final Map<String, ProcedureSchema> _procedures = {};
   final Map<String, FunctionSchema> _functions = {};
   final Map<String, TriggerSchema> _triggers = {};
@@ -654,9 +655,114 @@ class Catalog {
     }
   }
 
+  bool hasUser(String username) => _users.containsKey(username.toLowerCase());
+  bool hasAnyUsers() => _users.isNotEmpty;
+  List<String> listUsers() => _users.keys.toList();
+
+  bool isUserAdmin(String username) {
+    final u = username.toLowerCase();
+    if (u == 'admin' || u == 'sa') return true;
+    final rec = _users[u];
+    return rec != null && rec['role'] == 'admin';
+  }
+
+  void createUser(
+    String username,
+    String password, {
+    bool isAdmin = false,
+    bool saveToFile = true,
+  }) {
+    final u = username.toLowerCase().trim();
+    if (u.isEmpty) throw ArgumentError('Username cannot be empty.');
+    if (password.isEmpty) throw ArgumentError('Password cannot be empty.');
+    if (_users.containsKey(u)) {
+      throw Exception("User '$username' already exists.");
+    }
+    final salt = CryptoSecurity.generateSalt(16);
+    final iterations = CryptoSecurity.defaultIterations;
+    final derived = CryptoSecurity.pbkdf2DeriveKeys(
+      password,
+      salt,
+      iterations: iterations,
+    );
+    try {
+      _users[u] = {
+        'salt': base64Encode(salt),
+        'iterations': iterations,
+        'hash': base64Encode(derived.authKey),
+        'role': isAdmin || u == 'admin' || u == 'sa' ? 'admin' : 'user',
+      };
+    } finally {
+      derived.wipe();
+    }
+    if (saveToFile) save();
+  }
+
+  void alterUserPassword(
+    String username,
+    String newPassword, {
+    bool? isAdmin,
+    bool saveToFile = true,
+  }) {
+    final u = username.toLowerCase().trim();
+    final existing = _users[u];
+    if (existing == null) {
+      throw Exception("User '$username' does not exist.");
+    }
+    if (newPassword.isEmpty) throw ArgumentError('Password cannot be empty.');
+    final salt = CryptoSecurity.generateSalt(16);
+    final iterations = CryptoSecurity.defaultIterations;
+    final derived = CryptoSecurity.pbkdf2DeriveKeys(
+      newPassword,
+      salt,
+      iterations: iterations,
+    );
+    try {
+      _users[u] = {
+        'salt': base64Encode(salt),
+        'iterations': iterations,
+        'hash': base64Encode(derived.authKey),
+        'role': isAdmin == null
+            ? existing['role']
+            : (isAdmin ? 'admin' : 'user'),
+      };
+    } finally {
+      derived.wipe();
+    }
+    if (saveToFile) save();
+  }
+
+  bool dropUser(String username, {bool saveToFile = true}) {
+    final removed = _users.remove(username.toLowerCase().trim()) != null;
+    if (removed) {
+      _permissions.remove(username.toLowerCase().trim());
+      if (saveToFile) save();
+    }
+    return removed;
+  }
+
+  bool verifyUserPassword(String username, String password) {
+    final u = username.toLowerCase().trim();
+    final rec = _users[u];
+    if (rec == null) return false;
+    final salt = base64Decode(rec['salt'] as String);
+    final iterations = (rec['iterations'] as num).toInt();
+    final expectedHash = base64Decode(rec['hash'] as String);
+    final derived = CryptoSecurity.pbkdf2DeriveKeys(
+      password,
+      salt,
+      iterations: iterations,
+    );
+    try {
+      return CryptoSecurity.constantTimeEquals(derived.authKey, expectedHash);
+    } finally {
+      derived.wipe();
+    }
+  }
+
   bool hasPrivilege(String user, String tableName, String privilege) {
     final u = user.toLowerCase();
-    if (u == 'admin' || u == 'sa') return true;
+    if (isUserAdmin(u)) return true;
     final t = tableName.toLowerCase();
     final p = privilege.toLowerCase();
     final userMap = _permissions[u];
@@ -679,6 +785,7 @@ class Catalog {
       'triggers': Map<String, TriggerSchema>.from(_triggers),
       'views': Map<String, String>.from(_views),
       'materializedViews': Map<String, String>.from(_materializedViews),
+      'users': _users.map((k, v) => MapEntry(k, Map<String, dynamic>.from(v))),
     };
   }
 
@@ -778,6 +885,15 @@ class Catalog {
           _triggers[k.toString()] = TriggerSchema.fromJson(
             Map<String, dynamic>.from(v),
           );
+        }
+      });
+    }
+    _users.clear();
+    if (state['users'] != null) {
+      final rawUsers = state['users'] as Map;
+      rawUsers.forEach((k, v) {
+        if (v is Map) {
+          _users[k.toString().toLowerCase()] = Map<String, dynamic>.from(v);
         }
       });
     }
@@ -920,6 +1036,15 @@ class Catalog {
             }
           });
         }
+        if (jsonMap.containsKey('users')) {
+          final usersMap = jsonMap['users'] as Map<String, dynamic>;
+          usersMap.forEach((key, val) {
+            if ((!merge || !_users.containsKey(key.toLowerCase())) &&
+                val is Map) {
+              _users[key.toLowerCase()] = Map<String, dynamic>.from(val);
+            }
+          });
+        }
       }
     } catch (e) {
       if (e is DatabaseIntegrityException) rethrow;
@@ -1007,6 +1132,127 @@ class Catalog {
   bool loadedFromDisk = false;
   Timer? _saveTimer;
 
+  void _applyLoadedCatalogMap(Map<String, dynamic> jsonMap) {
+    _tableIndexesCache.clear();
+    _tables.clear();
+    _relationships.clear();
+    _indexes.clear();
+
+    if (jsonMap.containsKey('tables')) {
+      final tablesMap = jsonMap['tables'] as Map<String, dynamic>;
+      tablesMap.forEach((key, val) {
+        _tables[key.toLowerCase()] = TableSchema.fromJson(val);
+      });
+    } else {
+      jsonMap.forEach((key, val) {
+        _tables[key.toLowerCase()] = TableSchema.fromJson(val);
+      });
+    }
+
+    if (jsonMap.containsKey('relationships')) {
+      final relsMap = jsonMap['relationships'] as Map<String, dynamic>;
+      relsMap.forEach((key, val) {
+        _relationships[key.toLowerCase()] = RelationshipSchema.fromJson(val);
+      });
+    }
+
+    if (jsonMap.containsKey('indexes')) {
+      final indexesMap = jsonMap['indexes'] as Map<String, dynamic>;
+      indexesMap.forEach((key, val) {
+        _indexes[key.toLowerCase()] = IndexSchema.fromJson(val);
+      });
+    }
+    if (jsonMap.containsKey('stats')) {
+      final statsMap = jsonMap['stats'] as Map<String, dynamic>;
+      statsMap.forEach((key, val) {
+        _stats[key.toLowerCase()] = TableStats.fromJson(val);
+      });
+    }
+    _permissions.clear();
+    if (jsonMap.containsKey('permissions')) {
+      final permMap = jsonMap['permissions'] as Map<String, dynamic>;
+      permMap.forEach((user, tables) {
+        final userMap = <String, List<String>>{};
+        (tables as Map<String, dynamic>).forEach((table, privs) {
+          userMap[table] = List<String>.from(privs);
+        });
+        _permissions[user.toLowerCase()] = userMap;
+      });
+    }
+    _users.clear();
+    if (jsonMap.containsKey('users')) {
+      final usersMap = jsonMap['users'] as Map<String, dynamic>;
+      usersMap.forEach((user, rec) {
+        if (rec is Map) {
+          _users[user.toLowerCase()] = Map<String, dynamic>.from(rec);
+        }
+      });
+    }
+    _procedures.clear();
+    if (jsonMap.containsKey('procedures')) {
+      final procsMap = jsonMap['procedures'] as Map<String, dynamic>;
+      procsMap.forEach((key, val) {
+        _procedures[key.toLowerCase()] = ProcedureSchema.fromJson(val);
+      });
+    }
+    _functions.clear();
+    if (jsonMap.containsKey('functions')) {
+      final funcsMap = jsonMap['functions'] as Map<String, dynamic>;
+      funcsMap.forEach((key, val) {
+        _functions[key.toLowerCase()] = FunctionSchema.fromJson(val);
+      });
+    }
+    _triggers.clear();
+    if (jsonMap.containsKey('triggers')) {
+      final trigsMap = jsonMap['triggers'] as Map<String, dynamic>;
+      trigsMap.forEach((key, val) {
+        _triggers[key.toLowerCase()] = TriggerSchema.fromJson(val);
+      });
+    }
+    _views.clear();
+    if (jsonMap.containsKey('views')) {
+      final viewsMap = jsonMap['views'] as Map<String, dynamic>;
+      viewsMap.forEach((key, val) {
+        _views[key.toLowerCase()] = val.toString();
+      });
+    }
+    _materializedViews.clear();
+    if (jsonMap.containsKey('materializedViews')) {
+      final mvsMap = jsonMap['materializedViews'] as Map<String, dynamic>;
+      mvsMap.forEach((key, val) {
+        _materializedViews[key.toLowerCase()] = val.toString();
+      });
+    }
+  }
+
+  void loadSync() {
+    if (basePath == ':memory:' ||
+        basePath.startsWith(':memory:') ||
+        identical(0, 0.0)) return;
+    try {
+      final dirtyPrev = _dirtyCatalogsByPath[_catalogPath];
+      if (dirtyPrev != null && dirtyPrev._hasUnsavedChanges) {
+        dirtyPrev.save();
+      }
+      final file = File(_catalogPath);
+      if (!file.existsSync()) return;
+      loadedFromDisk = true;
+      _lastDiskModified = file.lastModifiedSync();
+      final rawBytes = file.readAsBytesSync();
+      if (rawBytes.isEmpty) return;
+      Uint8List contentBytes = rawBytes;
+      if (encryptionKey != null) {
+        contentBytes = _decryptCatalogBytes(rawBytes);
+      }
+      final content = utf8.decode(contentBytes);
+      final Map<String, dynamic> jsonMap = json.decode(content);
+      _applyLoadedCatalogMap(jsonMap);
+    } catch (e) {
+      if (e is DatabaseIntegrityException) rethrow;
+      throw DatabaseIntegrityException('Corrupted catalog metadata: $e');
+    }
+  }
+
   Future<void> load() async {
     if (basePath == ':memory:' ||
         basePath.startsWith(':memory:') ||
@@ -1028,88 +1274,7 @@ class Catalog {
       }
       final content = utf8.decode(contentBytes);
       final Map<String, dynamic> jsonMap = json.decode(content);
-      _tableIndexesCache.clear();
-      _tables.clear();
-      _relationships.clear();
-      _indexes.clear();
-
-      if (jsonMap.containsKey('tables')) {
-        final tablesMap = jsonMap['tables'] as Map<String, dynamic>;
-        tablesMap.forEach((key, val) {
-          _tables[key.toLowerCase()] = TableSchema.fromJson(val);
-        });
-      } else {
-        // Compatibility with older single-tier format
-        jsonMap.forEach((key, val) {
-          _tables[key.toLowerCase()] = TableSchema.fromJson(val);
-        });
-      }
-
-      if (jsonMap.containsKey('relationships')) {
-        final relsMap = jsonMap['relationships'] as Map<String, dynamic>;
-        relsMap.forEach((key, val) {
-          _relationships[key.toLowerCase()] = RelationshipSchema.fromJson(val);
-        });
-      }
-
-      if (jsonMap.containsKey('indexes')) {
-        final indexesMap = jsonMap['indexes'] as Map<String, dynamic>;
-        indexesMap.forEach((key, val) {
-          _indexes[key.toLowerCase()] = IndexSchema.fromJson(val);
-        });
-      }
-      if (jsonMap.containsKey('stats')) {
-        final statsMap = jsonMap['stats'] as Map<String, dynamic>;
-        statsMap.forEach((key, val) {
-          _stats[key.toLowerCase()] = TableStats.fromJson(val);
-        });
-      }
-      _permissions.clear();
-      if (jsonMap.containsKey('permissions')) {
-        final permMap = jsonMap['permissions'] as Map<String, dynamic>;
-        permMap.forEach((user, tables) {
-          final userMap = <String, List<String>>{};
-          (tables as Map<String, dynamic>).forEach((table, privs) {
-            userMap[table] = List<String>.from(privs);
-          });
-          _permissions[user.toLowerCase()] = userMap;
-        });
-      }
-      _procedures.clear();
-      if (jsonMap.containsKey('procedures')) {
-        final procsMap = jsonMap['procedures'] as Map<String, dynamic>;
-        procsMap.forEach((key, val) {
-          _procedures[key.toLowerCase()] = ProcedureSchema.fromJson(val);
-        });
-      }
-      _functions.clear();
-      if (jsonMap.containsKey('functions')) {
-        final funcsMap = jsonMap['functions'] as Map<String, dynamic>;
-        funcsMap.forEach((key, val) {
-          _functions[key.toLowerCase()] = FunctionSchema.fromJson(val);
-        });
-      }
-      _triggers.clear();
-      if (jsonMap.containsKey('triggers')) {
-        final trigsMap = jsonMap['triggers'] as Map<String, dynamic>;
-        trigsMap.forEach((key, val) {
-          _triggers[key.toLowerCase()] = TriggerSchema.fromJson(val);
-        });
-      }
-      _views.clear();
-      if (jsonMap.containsKey('views')) {
-        final viewsMap = jsonMap['views'] as Map<String, dynamic>;
-        viewsMap.forEach((key, val) {
-          _views[key.toLowerCase()] = val.toString();
-        });
-      }
-      _materializedViews.clear();
-      if (jsonMap.containsKey('materializedViews')) {
-        final mvsMap = jsonMap['materializedViews'] as Map<String, dynamic>;
-        mvsMap.forEach((key, val) {
-          _materializedViews[key.toLowerCase()] = val.toString();
-        });
-      }
+      _applyLoadedCatalogMap(jsonMap);
     } catch (e) {
       if (e is DatabaseIntegrityException) rethrow;
       throw DatabaseIntegrityException('Corrupted catalog metadata: $e');
@@ -1165,6 +1330,7 @@ class Catalog {
       'triggers': triggersMap,
       'views': _views,
       'materializedViews': _materializedViews,
+      'users': _users,
     };
   }
 

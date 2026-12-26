@@ -160,6 +160,298 @@ class Database {
     return outController.stream;
   }
 
+  /// Rebuilds all indexes (B+Tree, FTS, Trigram, HNSW, IVF-Flat) on [tableName]
+  /// from the table's current live rows. Called after VACUUM or ALTER DROP COLUMN
+  /// relocates physical `(pageId, slotId)` tuples.
+  void rebuildIndexesForTableSync(String tableName) {
+    final tName = tableName.toLowerCase();
+    final schema = catalog.getTableSchema(tName);
+    if (schema == null) return;
+    final indexes = catalog.getIndexesForTable(tName);
+    if (indexes.isEmpty) return;
+
+    // Remove stale index files/cache entries so rebuilt indexes contain only live tuples.
+    for (final idx in indexes) {
+      final idxName = idx.name.toLowerCase();
+      _indexCache.remove(idxName);
+      final method = (idx.usingMethod ?? 'btree').toLowerCase();
+      String ext = '.idx';
+      if (method == 'fts') {
+        ext = '.fts';
+      } else if (method == 'trigram') {
+        ext = '.trgm';
+      } else if (method == 'hnsw') {
+        ext = '.hnsw';
+      } else if (method == 'ivf' || method == 'ivfflat' || method == 'ivf_flat') {
+        ext = '.ivf_flat';
+      }
+      final idxPath = '$directory/$idxName$ext';
+      if (ext == '.idx') {
+        cache.evictTableSync(idxPath);
+      }
+      if (directory != ':memory:' && !identical(0, 0.0)) {
+        for (final side in const ['', '.iv', '.auth', '.pgj']) {
+          final f = File('$idxPath$side');
+          if (f.existsSync()) {
+            try {
+              f.deleteSync();
+            } catch (_) {}
+          }
+        }
+      }
+    }
+
+    final currentTx = cache.currentMvccTx;
+    final txManager = cache.mvccTxManager;
+    final currentTxId = currentTx?.txId ?? 0;
+    final activeTxIds = currentTx?.activeTxIds ?? const <int>{};
+
+    if (schema.isColumnar) {
+      final colTable = ColumnTableFile(
+        cache: cache,
+        tableName: schema.name,
+        dbDirectory: directory,
+        schema: schema,
+      );
+      for (final idx in indexes) {
+        final method = (idx.usingMethod ?? 'btree').toLowerCase();
+        final cIdx = schema.columnNamesLower.indexOf(idx.columnName.trim().toLowerCase());
+        if (cIdx == -1) continue;
+        final colPath = colTable.getColumnFilePath(cIdx);
+        final pageCount = cache.getActualPageCountSync(colPath);
+        if (method == 'hnsw') {
+          final hnsw = HnswIndex(
+            indexPath: '$directory/${idx.name.toLowerCase()}.hnsw',
+            autoSave: false,
+            encryptionKey: cache.encryptionKey,
+            authKey: cache.authKey,
+          );
+          int logicalRow = 0;
+          for (int p = 0; p < pageCount; p++) {
+            final page = cache.pinPageSync(colPath, p);
+            final rowCount = SlottedPageHelper.getRowCount(page);
+            for (int s = 0; s < rowCount; s++) {
+              final rec = SlottedPageHelper.getRecord(page, s);
+              if (rec != null) {
+                final val = DbValue.fromBytes(ByteData.sublistView(rec), 0, rec.length);
+                if (val is DbVector) {
+                  hnsw.insertSync(val, logicalRow >> 16, logicalRow & 0xFFFF);
+                }
+              }
+              logicalRow++;
+            }
+            cache.unpinPageSync(colPath, p, isDirty: false);
+          }
+          hnsw.saveSync();
+        } else if (method == 'ivf' || method == 'ivfflat' || method == 'ivf_flat') {
+          final ivf = IvfFlatIndex(
+            indexPath: '$directory/${idx.name.toLowerCase()}.ivf_flat',
+            autoSave: false,
+            encryptionKey: cache.encryptionKey,
+            authKey: cache.authKey,
+          );
+          int logicalRow = 0;
+          for (int p = 0; p < pageCount; p++) {
+            final page = cache.pinPageSync(colPath, p);
+            final rowCount = SlottedPageHelper.getRowCount(page);
+            for (int s = 0; s < rowCount; s++) {
+              final rec = SlottedPageHelper.getRecord(page, s);
+              if (rec != null) {
+                final val = DbValue.fromBytes(ByteData.sublistView(rec), 0, rec.length);
+                if (val is DbVector) {
+                  ivf.insertSync(val, logicalRow >> 16, logicalRow & 0xFFFF);
+                }
+              }
+              logicalRow++;
+            }
+            cache.unpinPageSync(colPath, p, isDirty: false);
+          }
+          ivf.saveSync();
+        }
+      }
+      notifyTableMutated(tName);
+      return;
+    }
+
+    final rowTable = RowTableFile(
+      cache: cache,
+      tableName: schema.name,
+      dbDirectory: directory,
+    );
+    rowTable.flushActivePageSync();
+    final pageCount = cache.getActualPageCountSync(rowTable.filePath);
+
+    final btrees = <(IndexSchema, BTreeIndex, List<int>)>[];
+    final ftsList = <(IndexSchema, FtsIndex, int)>[];
+    final trgmList = <(IndexSchema, TrigramIndex, int)>[];
+    final hnswList = <(IndexSchema, HnswIndex, int)>[];
+    final ivfList = <(IndexSchema, IvfFlatIndex, int)>[];
+
+    for (final idx in indexes) {
+      final method = (idx.usingMethod ?? 'btree').toLowerCase();
+      final idxName = idx.name.toLowerCase();
+      if (method == 'fts') {
+        final ci = schema.columnNamesLower.indexOf(idx.columnName.trim().toLowerCase());
+        if (ci != -1) {
+          ftsList.add((
+            idx,
+            FtsIndex(
+              indexPath: '$directory/$idxName.fts',
+              encryptionKey: cache.encryptionKey,
+              authKey: cache.authKey,
+            ),
+            ci,
+          ));
+        }
+      } else if (method == 'trigram') {
+        final ci = schema.columnNamesLower.indexOf(idx.columnName.trim().toLowerCase());
+        if (ci != -1) {
+          trgmList.add((
+            idx,
+            TrigramIndex(
+              indexPath: '$directory/$idxName.trgm',
+              autoSave: false,
+              encryptionKey: cache.encryptionKey,
+              authKey: cache.authKey,
+            ),
+            ci,
+          ));
+        }
+      } else if (method == 'hnsw') {
+        final ci = schema.columnNamesLower.indexOf(idx.columnName.trim().toLowerCase());
+        if (ci != -1) {
+          hnswList.add((
+            idx,
+            HnswIndex(
+              indexPath: '$directory/$idxName.hnsw',
+              autoSave: false,
+              encryptionKey: cache.encryptionKey,
+              authKey: cache.authKey,
+            ),
+            ci,
+          ));
+        }
+      } else if (method == 'ivf' || method == 'ivfflat' || method == 'ivf_flat') {
+        final ci = schema.columnNamesLower.indexOf(idx.columnName.trim().toLowerCase());
+        if (ci != -1) {
+          ivfList.add((
+            idx,
+            IvfFlatIndex(
+              indexPath: '$directory/$idxName.ivf_flat',
+              autoSave: false,
+              encryptionKey: cache.encryptionKey,
+              authKey: cache.authKey,
+            ),
+            ci,
+          ));
+        }
+      } else {
+        final cols = idx.columnName
+            .split(',')
+            .map((c) => schema.columnNamesLower.indexOf(c.trim().toLowerCase()))
+            .toList();
+        if (cols.every((c) => c != -1)) {
+          final btree = BTreeIndex(
+            cache: cache,
+            indexPath: '$directory/$idxName.idx',
+            keyColumns: cols.length,
+          );
+          btree.initSync();
+          _indexCache[idxName] = btree;
+          btrees.add((idx, btree, cols));
+        }
+      }
+    }
+
+    for (int p = 0; p < pageCount; p++) {
+      final page = cache.pinPageSync(rowTable.filePath, p);
+      final rowCount = SlottedPageHelper.getRowCount(page);
+      for (int s = 0; s < rowCount; s++) {
+        final recBytes = SlottedPageHelper.getRecord(page, s);
+        if (recBytes == null) continue;
+        List<DbValue> rowValues;
+        try {
+          final mvcc = MvccRecord.fromBytes(recBytes);
+          if (!txManager.isVisible(mvcc.xmin, mvcc.xmax, currentTxId, activeTxIds)) {
+            continue;
+          }
+          rowValues = RecordSerializer.deserializeRow(
+            mvcc.rowData,
+            schema.columnNames.length,
+            rowTable.toastManager,
+          );
+        } catch (_) {
+          rowValues = RecordSerializer.deserializeRow(
+            recBytes,
+            schema.columnNames.length,
+            rowTable.toastManager,
+          );
+        }
+        for (final (_, btree, cols) in btrees) {
+          final key = <double>[];
+          bool ok = true;
+          for (final ci in cols) {
+            if (ci >= rowValues.length) {
+              ok = false;
+              break;
+            }
+            final v = rowValues[ci];
+            if (v is DbInt) {
+              key.add(v.value.toDouble());
+            } else if (v is DbDouble) {
+              key.add(v.value);
+            } else if (v is DbText) {
+              key.add(BTreeIndex.stringToKey(v.value));
+            } else if (v is DbNull) {
+              ok = false;
+              break;
+            } else {
+              key.add(BTreeIndex.stringToKey(v.toString()));
+            }
+          }
+          if (ok && key.length == cols.length) {
+            btree.insertSync(key, p, s);
+          }
+        }
+        for (final (_, fts, ci) in ftsList) {
+          if (ci < rowValues.length && rowValues[ci] is DbText) {
+            fts.addDocumentSync((rowValues[ci] as DbText).value, p, s);
+          }
+        }
+        for (final (_, trgm, ci) in trgmList) {
+          if (ci < rowValues.length && rowValues[ci] is DbText) {
+            trgm.addDocumentSync((rowValues[ci] as DbText).value, p, s);
+          }
+        }
+        for (final (_, hnsw, ci) in hnswList) {
+          if (ci < rowValues.length && rowValues[ci] is DbVector) {
+            hnsw.insertSync(rowValues[ci] as DbVector, p, s);
+          }
+        }
+        for (final (_, ivf, ci) in ivfList) {
+          if (ci < rowValues.length && rowValues[ci] is DbVector) {
+            ivf.insertSync(rowValues[ci] as DbVector, p, s);
+          }
+        }
+      }
+      cache.unpinPageSync(rowTable.filePath, p, isDirty: false);
+    }
+
+    for (final (_, fts, _) in ftsList) {
+      fts.saveSync();
+    }
+    for (final (_, trgm, _) in trgmList) {
+      trgm.saveSync();
+    }
+    for (final (_, hnsw, _) in hnswList) {
+      hnsw.saveSync();
+    }
+    for (final (_, ivf, _) in ivfList) {
+      ivf.saveSync();
+    }
+    notifyTableMutated(tName);
+  }
+
   void _assertWritable(String operation) {
     if (readOnly) {
       throw DatabaseReadOnlyException(
@@ -366,6 +658,7 @@ class Database {
 
   final bool readOnly;
   final Duration lockTimeout;
+  final bool requireAuth;
 
   Database(
     this.directory, {
@@ -375,6 +668,7 @@ class Database {
     int maxCapacity = 50000,
     this.readOnly = false,
     this.lockTimeout = Duration.zero,
+    this.requireAuth = false,
   }) {
     config = EngineConfig.defaultConfig();
     catalog = Catalog(directory)..readOnly = readOnly;
@@ -383,6 +677,7 @@ class Database {
       dbDirectory: directory,
       useWal: useWal,
     ); // Configurable cache limit
+    auditLogger = AuditLogger(directory)..enabled = config.enableAuditLogging;
     if (passphrase != null) {
       _initCrypto(passphrase, authEnvelopeMode);
     } else if (directory != ':memory:' && !identical(0, 0.0)) {
@@ -400,7 +695,31 @@ class Database {
       dbDirectory: directory,
       getMacro: getMacro,
     );
-    auditLogger = AuditLogger(directory)..enabled = config.enableAuditLogging;
+  }
+
+  void createUser(String username, String password, {bool isAdmin = false}) {
+    _assertWritable('CREATE USER');
+    catalog.createUser(username, password, isAdmin: isAdmin);
+    auditLogger.logSecurityEvent('system', "CREATE USER '$username' (admin=$isAdmin)");
+  }
+
+  void alterUserPassword(String username, String newPassword, {bool? isAdmin}) {
+    _assertWritable('ALTER USER');
+    catalog.alterUserPassword(username, newPassword, isAdmin: isAdmin);
+    auditLogger.logSecurityEvent('system', "ALTER USER '$username'");
+  }
+
+  bool dropUser(String username) {
+    _assertWritable('DROP USER');
+    final removed = catalog.dropUser(username);
+    if (removed) {
+      auditLogger.logSecurityEvent('system', "DROP USER '$username'");
+    }
+    return removed;
+  }
+
+  bool verifyUser(String username, String password) {
+    return catalog.verifyUserPassword(username, password);
   }
 
   void _initCrypto(String passphrase, AuthEnvelopeMode authEnvelopeMode) {
@@ -414,6 +733,7 @@ class Database {
       cache.setCryptoKeys(derived.encKey, derived.authKey, mode: authEnvelopeMode);
       catalog.encryptionKey = derived.encKey;
       catalog.authKey = derived.authKey;
+      auditLogger.hmacKey = CryptoSecurity.deriveSubkey(derived.authKey, 'audit.log.hmac');
       return;
     }
 
@@ -524,6 +844,7 @@ class Database {
       cache.setCryptoKeys(derived.encKey, derived.authKey, mode: mode);
       catalog.encryptionKey = derived.encKey;
       catalog.authKey = derived.authKey;
+      auditLogger.hmacKey = CryptoSecurity.deriveSubkey(derived.authKey, 'audit.log.hmac');
     } else {
       metaFile.parent.createSync(recursive: true);
       final salt = CryptoSecurity.generateSalt(16);
@@ -573,6 +894,7 @@ class Database {
       cache.setCryptoKeys(derived.encKey, derived.authKey, mode: authEnvelopeMode);
       catalog.encryptionKey = derived.encKey;
       catalog.authKey = derived.authKey;
+      auditLogger.hmacKey = CryptoSecurity.deriveSubkey(derived.authKey, 'audit.log.hmac');
     }
   }
 
@@ -685,6 +1007,58 @@ class Database {
       Catalog.ensureGlobalCatalogTimer();
     }
     await _ensureJitWarmedUp();
+  }
+
+  /// Synchronous database initialization for native C FFI callers.
+  void initSync() {
+    if (directory != ':memory:' && !identical(0, 0.0)) {
+      final lockPath = '$directory/ultsql.lock';
+      final normKey =
+          File(lockPath).absolute.path.replaceAll('/', '\\').toLowerCase();
+      final lockFile = File(lockPath);
+      if (!lockFile.existsSync()) {
+        try {
+          lockFile.parent.createSync(recursive: true);
+          lockFile.createSync();
+        } catch (_) {}
+      }
+      final lockType = readOnly ? FileLock.shared : FileLock.exclusive;
+      final openMode = readOnly ? FileMode.read : FileMode.write;
+      final hasExclusiveInProcess =
+          (_inProcessExclusiveLocks[normKey] ?? 0) > 0;
+      final hasSharedInProcess = (_inProcessSharedLocks[normKey] ?? 0) > 0;
+      if (readOnly
+          ? hasExclusiveInProcess
+          : (hasExclusiveInProcess || hasSharedInProcess)) {
+        throw DatabaseLockException(
+          "Database at '$directory' is locked by another process.",
+        );
+      }
+      try {
+        _lockFile = lockFile.openSync(mode: openMode);
+        _lockFile!.lockSync(lockType);
+        if (readOnly) {
+          _inProcessSharedLocks[normKey] =
+              (_inProcessSharedLocks[normKey] ?? 0) + 1;
+        } else {
+          _inProcessExclusiveLocks[normKey] = 1;
+        }
+      } catch (_) {
+        try {
+          _lockFile?.closeSync();
+        } catch (_) {}
+        _lockFile = null;
+        throw DatabaseLockException(
+          "Database at '$directory' is locked by another process.",
+        );
+      }
+    }
+    catalog.loadSync();
+    cache.recoverSync(catalog);
+    if (directory != ':memory:' && !identical(0, 0.0)) {
+      cache.ensureDeferredDropTimer();
+      Catalog.ensureGlobalCatalogTimer();
+    }
   }
 
   static bool _jitWarmedUp = false;
@@ -881,14 +1255,57 @@ class Database {
     return btree;
   }
 
-  Future<void> close() async {
-    await catalog.flushPendingSave();
+  void closeSync() {
+    catalog.save();
     Catalog.stopGlobalCatalogTimerIfClean();
     auditLogger.closeSync();
+    if (auditLogger.hmacKey != null) {
+      CryptoSecurity.wipe(auditLogger.hmacKey!);
+      auditLogger.hmacKey = null;
+    }
     _indexCache.clear();
     cache.closeAllSync();
     cache.wipeCryptoKeys();
     catalog.encryptionKey = null;
+    catalog.authKey = null;
+    final hadLock = _lockFile != null;
+    if (_lockFile != null) {
+      try {
+        _lockFile!.unlockSync();
+        _lockFile!.closeSync();
+      } catch (_) {}
+      _lockFile = null;
+    }
+    if (hadLock && directory != ':memory:' && !identical(0, 0.0)) {
+      final lockPath = '$directory/ultsql.lock';
+      final normKey =
+          File(lockPath).absolute.path.replaceAll('/', '\\').toLowerCase();
+      if (readOnly) {
+        final cur = _inProcessSharedLocks[normKey] ?? 0;
+        if (cur <= 1) {
+          _inProcessSharedLocks.remove(normKey);
+        } else {
+          _inProcessSharedLocks[normKey] = cur - 1;
+        }
+      } else {
+        _inProcessExclusiveLocks.remove(normKey);
+      }
+    }
+  }
+
+  Future<void> close() async {
+    await catalog.flushPendingSave();
+    Catalog.stopGlobalCatalogTimerIfClean();
+    auditLogger.closeSync();
+    if (auditLogger.hmacKey != null) {
+      CryptoSecurity.wipe(auditLogger.hmacKey!);
+      auditLogger.hmacKey = null;
+    }
+    _indexCache.clear();
+    cache.closeAllSync();
+    cache.wipeCryptoKeys();
+    catalog.encryptionKey = null;
+    catalog.authKey = null;
     final hadLock = _lockFile != null;
     if (_lockFile != null) {
       try {
@@ -940,11 +1357,13 @@ class _FastPointLookupPlan {
   final int colIndex;
   final int? placeholderParamIndex;
   final double? literalKey;
+  final String? literalText;
   final List<int> projectedColIndices;
   final List<String> columnNames;
   final bool isPrimaryKey;
   final bool isAllColumns;
   final bool hasDefaults;
+  final bool isTextKey;
 
   _FastPointLookupPlan({
     required this.schema,
@@ -954,11 +1373,13 @@ class _FastPointLookupPlan {
     required this.colIndex,
     this.placeholderParamIndex,
     this.literalKey,
+    this.literalText,
     required this.projectedColIndices,
     required this.columnNames,
     required this.isPrimaryKey,
     required this.isAllColumns,
     required this.hasDefaults,
+    this.isTextKey = false,
   });
 }
 
@@ -967,7 +1388,7 @@ class PreparedStatement {
   final ASTNode statement;
   late final Interpreter _interpreter;
   _FastPointLookupPlan? _pointPlan;
-  final Map<double, List<DbValue>> _hotRowCache = {};
+  final Map<Object, List<DbValue>> _hotRowCache = {};
   late final List<List<DbValue>> _pointRowsContainer = [const []];
   QueryResult? _pointResultHit;
   QueryResult? _pointResultEmpty;
@@ -1043,6 +1464,7 @@ class PreparedStatement {
 
     int? placeholderIdx;
     double? literalVal;
+    String? literalText;
     if (valExpr is PlaceholderExpr) {
       placeholderIdx = valExpr.index ?? 0;
     } else if (valExpr is LiteralExpr) {
@@ -1051,6 +1473,7 @@ class PreparedStatement {
         literalVal = v.toDouble();
       } else if (v is String) {
         literalVal = BTreeIndex.stringToKey(v);
+        literalText = v;
       } else {
         return null;
       }
@@ -1108,6 +1531,13 @@ class PreparedStatement {
 
     final rowPager = db.cache.getOrCreatePager(rowTable.filePath);
 
+    final colType = schema.columnTypes[cIdx];
+    final isTextKey = colType == DataType.text ||
+        colType == DataType.uuid ||
+        colType == DataType.datetime ||
+        colType == DataType.json ||
+        literalText != null;
+
     return _FastPointLookupPlan(
       schema: schema,
       rowTable: rowTable,
@@ -1116,17 +1546,20 @@ class PreparedStatement {
       colIndex: cIdx,
       placeholderParamIndex: placeholderIdx,
       literalKey: literalVal,
+      literalText: literalText,
       projectedColIndices: projectedIndices,
       columnNames: colNames,
       isPrimaryKey: isPk,
       isAllColumns: isAllCols,
       hasDefaults: hasDefaults,
+      isTextKey: isTextKey,
     );
   }
 
   QueryResult _executePointLookup(List<dynamic> params) {
     final plan = _pointPlan!;
     double? dKey = plan.literalKey;
+    String? expectedText = plan.literalText;
     if (plan.placeholderParamIndex != null) {
       final pIdx = plan.placeholderParamIndex!;
       if (pIdx >= params.length) {
@@ -1144,17 +1577,35 @@ class PreparedStatement {
       } else if (pVal is num) {
         dKey = pVal.toDouble();
       } else if (pVal is DbText) {
-        final str = pVal.value;
-        dKey = BTreeIndex.stringToKey(str);
+        expectedText = pVal.value;
+        dKey = BTreeIndex.stringToKey(expectedText);
       } else if (pVal is String) {
-        dKey = BTreeIndex.stringToKey(pVal);
+        expectedText = pVal;
+        dKey = BTreeIndex.stringToKey(expectedText);
       } else {
         dKey = pVal.hashCode.toDouble();
+        expectedText = pVal.toString();
       }
     }
 
     if (dKey == null) {
       return _pointResultEmpty ?? QueryResult(columns: plan.columnNames, rows: [], message: '0 rows selected.');
+    }
+
+    final Object cacheKey = (plan.isTextKey && expectedText != null) ? expectedText : dKey;
+    bool verifyTextMatch(ByteData bd, int rowStart, int rowLen) {
+      if (expectedText == null && !plan.isTextKey) return true;
+      if (expectedText == null) return true;
+      final cell = RecordSerializer.deserializeCellFromView(
+        bd,
+        rowStart,
+        rowLen,
+        plan.colIndex,
+        plan.rowTable.toastManager,
+      );
+      if (cell is DbText) return cell.value == expectedText;
+      if (cell is DbNull) return false;
+      return cell.toString() == expectedText;
     }
 
     final currentTx = db.cache.currentMvccTx;
@@ -1164,7 +1615,7 @@ class PreparedStatement {
 
     if (plan.isPrimaryKey) {
       if (currentTxId == 0 && activeTxIds.isEmpty) {
-        final cached = _hotRowCache[dKey];
+        final cached = _hotRowCache[cacheKey];
         if (cached != null) {
           if (_pointResultHit != null) {
             _pointRowsContainer[0] = cached;
@@ -1173,70 +1624,82 @@ class PreparedStatement {
           return QueryResult(columns: plan.columnNames, rows: [cached], message: '1 row selected.');
         }
       }
-      final int packed;
-      if (plan.btree.keyColumns == 1) {
-        packed = plan.btree.searchKey1PackedSync(dKey);
+      final candidatePtrs = <int>[];
+      if (plan.btree.keyColumns == 1 && expectedText == null) {
+        final packed = plan.btree.searchKey1PackedSync(dKey);
+        if (packed != -1) candidatePtrs.add(packed);
       } else {
-        final ptr = plan.btree.searchSync([dKey]);
-        packed = ptr != null ? ((ptr.pageId << 16) | ptr.slotId) : -1;
+        final ptrs = plan.btree.searchRangeSync([dKey], [dKey]);
+        for (final ptr in ptrs) {
+          candidatePtrs.add((ptr.pageId << 16) | ptr.slotId);
+        }
+        if (candidatePtrs.isEmpty) {
+          final ptr = plan.btree.searchSync([dKey]);
+          if (ptr != null) candidatePtrs.add((ptr.pageId << 16) | ptr.slotId);
+        }
       }
-      if (packed == -1) {
+      if (candidatePtrs.isEmpty) {
         return _pointResultEmpty ?? QueryResult(columns: plan.columnNames, rows: [], message: '0 rows selected.');
       }
-      final pageId = packed >> 16;
-      final slotId = packed & 0xFFFF;
+      for (final packed in candidatePtrs) {
+        final pageId = packed >> 16;
+        final slotId = packed & 0xFFFF;
 
-      final Page page = plan.rowPager.lastPage?.pageId == pageId
-          ? plan.rowPager.lastPage!
-          : (plan.rowPager.getCachedPage(pageId) ?? db.cache.pinPagerPageSync(plan.rowPager, pageId));
-      plan.rowPager.lastPage = page;
-      final data = page.byteData;
-      final slotOffset = SlottedPageHelper.headerSize + slotId * 4;
-      if (slotOffset + 4 <= page.data.length) {
-        final recOffset = data.getUint16(slotOffset);
-        final recLen = data.getUint16(slotOffset + 2);
-        if (recLen >= 12 && recOffset + recLen <= page.data.length) {
-          final xmax = data.getUint32(recOffset + 4);
-          final bool isVis = (currentTxId == 0 && activeTxIds.isEmpty && xmax == 0 && !txManager.hasActiveTx && !txManager.hasAbortedTx) ||
-              txManager.isVisible(data.getUint32(recOffset), xmax, currentTxId, activeTxIds);
-          if (isVis) {
-            final rowStart = recOffset + 12;
-            final rowLen = recLen - 12;
-            final List<DbValue> row;
-            if (plan.isAllColumns && !plan.hasDefaults) {
-              row = RecordSerializer.deserializeRowFromView(
-                data,
-                rowStart,
-                rowLen,
-                plan.schema.columnNames.length,
-                plan.rowTable.toastManager,
-              );
-            } else {
-              row = List<DbValue>.generate(plan.projectedColIndices.length, (i) {
-                final cIdx = plan.projectedColIndices[i];
-                DbValue val = RecordSerializer.deserializeCellFromView(
+        final Page page = plan.rowPager.lastPage?.pageId == pageId
+            ? plan.rowPager.lastPage!
+            : (plan.rowPager.getCachedPage(pageId) ?? db.cache.pinPagerPageSync(plan.rowPager, pageId));
+        plan.rowPager.lastPage = page;
+        final data = page.byteData;
+        final slotOffset = SlottedPageHelper.headerSize + slotId * 4;
+        if (slotOffset + 4 <= page.data.length) {
+          final recOffset = data.getUint16(slotOffset);
+          final recLen = data.getUint16(slotOffset + 2);
+          if (recLen >= 12 && recOffset + recLen <= page.data.length) {
+            final xmax = data.getUint32(recOffset + 4);
+            final bool isVis = (currentTxId == 0 && activeTxIds.isEmpty && xmax == 0 && !txManager.hasActiveTx && !txManager.hasAbortedTx) ||
+                txManager.isVisible(data.getUint32(recOffset), xmax, currentTxId, activeTxIds);
+            if (isVis) {
+              final rowStart = recOffset + 12;
+              final rowLen = recLen - 12;
+              if (!verifyTextMatch(data, rowStart, rowLen)) {
+                continue;
+              }
+              final List<DbValue> row;
+              if (plan.isAllColumns && !plan.hasDefaults) {
+                row = RecordSerializer.deserializeRowFromView(
                   data,
                   rowStart,
                   rowLen,
-                  cIdx,
+                  plan.schema.columnNames.length,
                   plan.rowTable.toastManager,
                 );
-                if (val is DbNull &&
-                    cIdx < plan.schema.columnDefaultValues.length &&
-                    plan.schema.columnDefaultValues[cIdx] != null) {
-                  val = evaluateExpression(plan.schema.columnDefaultValues[cIdx]!, {});
-                }
-                return val;
-              });
+              } else {
+                row = List<DbValue>.generate(plan.projectedColIndices.length, (i) {
+                  final cIdx = plan.projectedColIndices[i];
+                  DbValue val = RecordSerializer.deserializeCellFromView(
+                    data,
+                    rowStart,
+                    rowLen,
+                    cIdx,
+                    plan.rowTable.toastManager,
+                  );
+                  if (val is DbNull &&
+                      cIdx < plan.schema.columnDefaultValues.length &&
+                      plan.schema.columnDefaultValues[cIdx] != null) {
+                    val = evaluateExpression(plan.schema.columnDefaultValues[cIdx]!, {});
+                  }
+                  return val;
+                });
+              }
+              if (currentTxId == 0 && activeTxIds.isEmpty && _hotRowCache.length < 50000) {
+                _hotRowCache[cacheKey] = row;
+              }
+              if (_pointResultHit != null) {
+                _pointRowsContainer[0] = row;
+                return _pointResultHit!;
+              }
+              return QueryResult(columns: plan.columnNames, rows: [row], message: '1 row selected.');
             }
-            if (currentTxId == 0 && activeTxIds.isEmpty && _hotRowCache.length < 50000) {
-              _hotRowCache[dKey] = row;
-            }
-            if (_pointResultHit != null) {
-              _pointRowsContainer[0] = row;
-              return _pointResultHit!;
-            }
-            return QueryResult(columns: plan.columnNames, rows: [row], message: '1 row selected.');
           }
         }
       }
@@ -1270,6 +1733,11 @@ class PreparedStatement {
                     recBytes.offsetInBytes + rowStartOffset,
                     recBytes.length - rowStartOffset,
                   );
+            final bd = ByteData.sublistView(rowPayload);
+            final rowLength = rowPayload.length;
+            if (!verifyTextMatch(bd, 0, rowLength)) {
+              continue;
+            }
 
             final List<DbValue> row;
             if (plan.isAllColumns && !plan.hasDefaults) {
@@ -1279,8 +1747,6 @@ class PreparedStatement {
                 plan.rowTable.toastManager,
               );
             } else {
-              final bd = ByteData.sublistView(rowPayload);
-              final rowLength = rowPayload.length;
               row = List<DbValue>.generate(plan.projectedColIndices.length, (i) {
                 final cIdx = plan.projectedColIndices[i];
                 DbValue val = RecordSerializer.deserializeCellFromView(
@@ -1308,10 +1774,30 @@ class PreparedStatement {
     }
   }
 
+  void _auditPrepared(String kind, List<dynamic> params) {
+    if (!db.config.enableAuditLogging) return;
+    final isSelect = statement is SelectStmt;
+    if (isSelect && !db.config.auditSelectQueries) return;
+    db.auditLogger.logQuery(
+      _interpreter.currentUser,
+      '[$kind params=${params.length} redacted] ${statement.runtimeType}',
+    );
+  }
+
   Future<QueryResult> execute([List<dynamic> params = const []]) async {
+    final sw = db.config.slowQueryThresholdMs > 0 ? (Stopwatch()..start()) : null;
     if (_pointPlan != null) {
-      return _executePointLookup(params);
+      _auditPrepared('PREPARED_POINT', params);
+      final res = _executePointLookup(params);
+      if (sw != null) {
+        sw.stop();
+        if (sw.elapsedMilliseconds >= db.config.slowQueryThresholdMs) {
+          db.config.onSlowQuery?.call('PREPARED_POINT ${statement.runtimeType}', sw.elapsed);
+        }
+      }
+      return res;
     }
+    _auditPrepared('PREPARED', params);
     final List<DbValue> dbParams = params is List<DbValue>
         ? params
         : params.map<DbValue>((p) => p is DbValue ? p : DbValue.parseLiteral(p)).toList();
@@ -1336,13 +1822,29 @@ class PreparedStatement {
       return QueryResult(columns: [], rows: [], message: res.toString());
     } finally {
       JitCompiler.currentParams = null;
+      if (sw != null) {
+        sw.stop();
+        if (sw.elapsedMilliseconds >= db.config.slowQueryThresholdMs) {
+          db.config.onSlowQuery?.call('PREPARED ${statement.runtimeType}', sw.elapsed);
+        }
+      }
     }
   }
 
   QueryResult executeSync([List<dynamic> params = const []]) {
+    final sw = db.config.slowQueryThresholdMs > 0 ? (Stopwatch()..start()) : null;
     if (_pointPlan != null) {
-      return _executePointLookup(params);
+      _auditPrepared('PREPARED_POINT_SYNC', params);
+      final res = _executePointLookup(params);
+      if (sw != null) {
+        sw.stop();
+        if (sw.elapsedMilliseconds >= db.config.slowQueryThresholdMs) {
+          db.config.onSlowQuery?.call('PREPARED_POINT_SYNC ${statement.runtimeType}', sw.elapsed);
+        }
+      }
+      return res;
     }
+    _auditPrepared('PREPARED_SYNC', params);
     final List<DbValue> dbParams = params is List<DbValue>
         ? params
         : params.map<DbValue>((p) => p is DbValue ? p : DbValue.parseLiteral(p)).toList();
@@ -1364,6 +1866,12 @@ class PreparedStatement {
       return QueryResult(columns: [], rows: [], message: res.toString());
     } finally {
       JitCompiler.currentParams = null;
+      if (sw != null) {
+        sw.stop();
+        if (sw.elapsedMilliseconds >= db.config.slowQueryThresholdMs) {
+          db.config.onSlowQuery?.call('PREPARED_SYNC ${statement.runtimeType}', sw.elapsed);
+        }
+      }
     }
   }
 
@@ -1376,6 +1884,12 @@ class PreparedStatement {
     }
     final insertStmt = statement as InsertStmt;
     final tableName = insertStmt.tableName.toLowerCase();
+    if (db.config.enableAuditLogging) {
+      db.auditLogger.logQuery(
+        _interpreter.currentUser,
+        '[PREPARED_BATCH table=$tableName rows=${batchParams.length} redacted]',
+      );
+    }
     final schema = db.catalog.getTableSchema(tableName);
     if (schema == null) {
       throw Exception("Table '$tableName' does not exist.");
@@ -1793,11 +2307,110 @@ class Interpreter {
   late SessionTxContext _sessionContext;
   final Map<SelectStmt, PlanNode> _selectPlanCache = {};
 
-  Interpreter(this.db) {
+  Interpreter(this.db, {String? initialUser}) {
+    currentUser = initialUser ??
+        ((db.requireAuth || db.catalog.hasAnyUsers()) ? 'public' : 'admin');
     _sessionContext = db.cache.createSessionContext();
     db.onTableMutated((_) {
       _selectPlanCache.clear();
     });
+  }
+
+  /// Synchronous SQL script execution for native C FFI callers.
+  QueryResult executeScriptSync(String sqlScript) {
+    db.cache.activeDirectContext = _sessionContext;
+    final stopwatch = Stopwatch()..start();
+    dbmsOutputLog.clear();
+    _env.clear();
+    bool catalogModified = false;
+    bool hadMutations = false;
+    QueryResult? lastResult;
+    final messages = <String>[];
+    try {
+      List<ASTNode> statements;
+      if (_astCache.containsKey(sqlScript)) {
+        statements = _astCache[sqlScript]!;
+      } else {
+        final lexer = Lexer(sqlScript);
+        final tokens = lexer.tokenize();
+        final errors = tokens.where((t) => t.type == TokenType.invalid).toList();
+        if (errors.isNotEmpty) {
+          throw Exception(
+            "Lexer error: ${errors.first.lexeme} at Line ${errors.first.line}:${errors.first.column}",
+          );
+        }
+        final parser = Parser(tokens);
+        statements = parser.parseScript();
+      }
+      if (statements.isEmpty) {
+        throw Exception("No SQL statements found to execute.");
+      }
+      for (final stmt in statements) {
+        if (stmt is CreateTableStmt ||
+            stmt is CreateRelationshipStmt ||
+            stmt is CreateIndexStmt ||
+            stmt is CreatePolicyStmt ||
+            stmt is CreateProcedureStmt ||
+            stmt is CreateFunctionStmt ||
+            stmt is AlterTableStmt ||
+            stmt is CreateUserStmt ||
+            stmt is AlterUserStmt ||
+            stmt is DropUserStmt) {
+          catalogModified = true;
+        }
+        if (stmt is InsertStmt ||
+            stmt is UpdateStmt ||
+            stmt is DeleteStmt ||
+            stmt is TruncateTableStmt) {
+          hadMutations = true;
+        }
+        final res = _executeNodeSync(stmt);
+        if (res is Future) {
+          throw UnsupportedError(
+            'Async statement is not supported in executeScriptSync.',
+          );
+        }
+        if (res is QueryResult) {
+          lastResult = res;
+          if (res.message.isNotEmpty) messages.add(res.message);
+        }
+      }
+      if (hadMutations) {
+        _flushDelayedIndexUpdates();
+        _flushActiveTablePages();
+      }
+      if (catalogModified) {
+        if (db.directory != ':memory:' && !identical(0, 0.0)) {
+          db.catalog.save();
+        }
+        _referencingTablesCache.clear();
+        _insertSchemaCache.clear();
+        _insertClosuresCache.clear();
+        _jitCache.clear();
+        _schemaKeyToIndexCache.clear();
+        db.planner.invalidateCaches();
+      }
+      if (hadMutations && !db.cache.isTransactionActive && !db.cache.useWal) {
+        db.cache.flushAllSync();
+      }
+      stopwatch.stop();
+      final combinedMessage = messages.join('\n');
+      return QueryResult(
+        columns: lastResult?.columns ?? [],
+        rows: lastResult?.rows ?? [],
+        message: combinedMessage.isEmpty
+            ? 'Statement executed successfully.'
+            : combinedMessage,
+        executionTime: stopwatch.elapsed,
+        dbmsOutputLog: List<String>.from(dbmsOutputLog),
+      );
+    } catch (_) {
+      stopwatch.stop();
+      _delayedIndexUpdates.clear();
+      _flushActiveTablePages();
+      db.cache.rollbackTransactionSync(db.catalog);
+      rethrow;
+    }
   }
 
   FlightRecorderReport? lastTelemetryReport;
@@ -1929,7 +2542,8 @@ class Interpreter {
 
 
       if (db.config.enableAuditLogging &&
-          (lowerSqlTrimmed.contains('insert') ||
+          ((db.config.auditSelectQueries && lowerSqlTrimmed.startsWith('select')) ||
+          lowerSqlTrimmed.contains('insert') ||
           lowerSqlTrimmed.contains('update') ||
           lowerSqlTrimmed.contains('delete') ||
           lowerSqlTrimmed.contains('create') ||
@@ -2034,6 +2648,10 @@ class Interpreter {
         }
 
         stopwatch.stop();
+        if (db.config.slowQueryThresholdMs > 0 &&
+            stopwatch.elapsedMilliseconds >= db.config.slowQueryThresholdMs) {
+          db.config.onSlowQuery?.call(sqlScript, stopwatch.elapsed);
+        }
         if (recordTelemetry) {
           lastTelemetryReport = FlightRecorder.stop(
             rowsReturned: lastResult?.rows.length ?? 0,
@@ -2157,6 +2775,9 @@ class Interpreter {
             node is CreateMacroStmt ||
             node is GrantStmt ||
             node is RevokeStmt ||
+            node is CreateUserStmt ||
+            node is AlterUserStmt ||
+            node is DropUserStmt ||
             node is VacuumStmt ||
             node is GenerateStmt ||
             node is CreateDatabaseStmt)) {
@@ -2386,16 +3007,151 @@ class Interpreter {
     if (node is GenerateStmt) {
       return _executeGenerate();
     }
+    if (node is CreateUserStmt) {
+      if (!db.catalog.isUserAdmin(currentUser)) {
+        db.auditLogger.logSecurityEvent(
+          currentUser,
+          "DENIED CREATE USER '${node.username}'",
+        );
+        throw Exception(
+          "Permission denied: admin privilege required to execute CREATE USER.",
+        );
+      }
+      db.catalog.createUser(node.username, node.password, isAdmin: node.isAdmin);
+      db.auditLogger.logSecurityEvent(
+        currentUser,
+        "CREATE USER '${node.username}' (admin=${node.isAdmin})",
+      );
+      return QueryResult(
+        columns: [],
+        rows: [],
+        message: "User '${node.username}' created.",
+      );
+    }
+    if (node is AlterUserStmt) {
+      if (!db.catalog.isUserAdmin(currentUser)) {
+        db.auditLogger.logSecurityEvent(
+          currentUser,
+          "DENIED ALTER USER '${node.username}'",
+        );
+        throw Exception(
+          "Permission denied: admin privilege required to execute ALTER USER.",
+        );
+      }
+      db.catalog.alterUserPassword(
+        node.username,
+        node.password,
+        isAdmin: node.isAdmin,
+      );
+      db.auditLogger.logSecurityEvent(
+        currentUser,
+        "ALTER USER '${node.username}'",
+      );
+      return QueryResult(
+        columns: [],
+        rows: [],
+        message: "User '${node.username}' updated.",
+      );
+    }
+    if (node is DropUserStmt) {
+      if (!db.catalog.isUserAdmin(currentUser)) {
+        db.auditLogger.logSecurityEvent(
+          currentUser,
+          "DENIED DROP USER '${node.username}'",
+        );
+        throw Exception(
+          "Permission denied: admin privilege required to execute DROP USER.",
+        );
+      }
+      final removed = db.catalog.dropUser(node.username);
+      if (!removed && !node.ifExists) {
+        throw Exception("User '${node.username}' does not exist.");
+      }
+      db.auditLogger.logSecurityEvent(
+        currentUser,
+        "DROP USER '${node.username}'",
+      );
+      return QueryResult(
+        columns: [],
+        rows: [],
+        message: removed
+            ? "User '${node.username}' dropped."
+            : "User '${node.username}' did not exist.",
+      );
+    }
     if (node is GrantStmt) {
+      if (!db.catalog.isUserAdmin(currentUser)) {
+        db.auditLogger.logSecurityEvent(
+          currentUser,
+          "DENIED GRANT ${node.privilege} ON ${node.tableName} TO '${node.user}'",
+        );
+        throw Exception(
+          "Permission denied: admin privilege required to execute GRANT.",
+        );
+      }
       db.catalog.grantPrivilege(node.user, node.tableName, node.privilege);
+      db.auditLogger.logSecurityEvent(
+        currentUser,
+        "GRANT ${node.privilege} ON ${node.tableName} TO '${node.user}'",
+      );
       return QueryResult(columns: [], rows: [], message: 'Grant succeeded.');
     }
     if (node is RevokeStmt) {
+      if (!db.catalog.isUserAdmin(currentUser)) {
+        db.auditLogger.logSecurityEvent(
+          currentUser,
+          "DENIED REVOKE ${node.privilege} ON ${node.tableName} FROM '${node.user}'",
+        );
+        throw Exception(
+          "Permission denied: admin privilege required to execute REVOKE.",
+        );
+      }
       db.catalog.revokePrivilege(node.user, node.tableName, node.privilege);
+      db.auditLogger.logSecurityEvent(
+        currentUser,
+        "REVOKE ${node.privilege} ON ${node.tableName} FROM '${node.user}'",
+      );
       return QueryResult(columns: [], rows: [], message: 'Revoke succeeded.');
     }
     if (node is SetUserStmt) {
-      currentUser = node.username;
+      final target = node.username.trim();
+      final targetLower = target.toLowerCase();
+      final callerIsAdmin = db.catalog.isUserAdmin(currentUser);
+      final targetIsRegistered = db.catalog.hasUser(targetLower);
+      final targetIsAdmin = db.catalog.isUserAdmin(targetLower);
+
+      if (node.password != null) {
+        if (!targetIsRegistered ||
+            !db.catalog.verifyUserPassword(targetLower, node.password!)) {
+          db.auditLogger.logSecurityEvent(
+            currentUser,
+            "DENIED SET USER '$target' (invalid credentials)",
+          );
+          throw Exception(
+            "Permission denied: invalid credentials for user '$target'.",
+          );
+        }
+      } else if (!callerIsAdmin || targetIsAdmin && targetLower != currentUser.toLowerCase()) {
+        db.auditLogger.logSecurityEvent(
+          currentUser,
+          "DENIED SET USER '$target' (authentication required)",
+        );
+        throw Exception(
+          "Permission denied: authentication required to switch to user '$target'.",
+        );
+      } else if (targetIsRegistered && !callerIsAdmin) {
+        db.auditLogger.logSecurityEvent(
+          currentUser,
+          "DENIED SET USER '$target' (password required)",
+        );
+        throw Exception(
+          "Permission denied: password required for user '$target'.",
+        );
+      }
+
+      final prev = currentUser;
+      currentUser = target;
+      db.auditLogger.logSecurityEvent(prev, "SET USER '$currentUser'");
       return QueryResult(
         columns: [],
         rows: [],
@@ -2403,6 +3159,15 @@ class Interpreter {
       );
     }
     if (node is SetEngineOptionStmt) {
+      if (!db.catalog.isUserAdmin(currentUser)) {
+        db.auditLogger.logSecurityEvent(
+          currentUser,
+          "DENIED SET ENGINE_OPTION '${node.optionName}'",
+        );
+        throw Exception(
+          "Permission denied: admin privilege required to modify engine options.",
+        );
+      }
       final name = node.optionName
           .toLowerCase()
           .replaceAll("'", "")
@@ -2426,6 +3191,10 @@ class Interpreter {
         db.config.enableTlsEncryption = node.optionValue;
       else
         throw Exception('Unknown engine option: ${node.optionName}');
+      db.auditLogger.logSecurityEvent(
+        currentUser,
+        "SET ENGINE_OPTION '$name' = ${node.optionValue ? 'ON' : 'OFF'}",
+      );
       return QueryResult(
         columns: [],
         rows: [],
@@ -2839,17 +3608,26 @@ END;
         }
 
         if (db.directory != ':memory:' && !identical(0, 0.0)) {
-          // Delete the file for the dropped column
-          final fileToDelete = File('${db.directory}/${schema.name}.col_$colIdx');
-          if (fileToDelete.existsSync()) {
-            fileToDelete.deleteSync();
+          // Delete the file and crypto sidecars for the dropped column
+          for (final ext in const ['', '.iv', '.auth', '.pgj']) {
+            final fileToDelete =
+                File('${db.directory}/${schema.name}.col_$colIdx$ext');
+            if (fileToDelete.existsSync()) {
+              try {
+                fileToDelete.deleteSync();
+              } catch (_) {}
+            }
           }
 
-          // Rename remaining column files
+          // Rename remaining column files and their crypto sidecars
           for (int i = colIdx + 1; i < colCount; i++) {
-            final oldFile = File('${db.directory}/${schema.name}.col_$i');
-            if (oldFile.existsSync()) {
-              oldFile.renameSync('${db.directory}/${schema.name}.col_${i - 1}');
+            for (final ext in const ['', '.iv', '.auth', '.pgj']) {
+              final oldFile = File('${db.directory}/${schema.name}.col_$i$ext');
+              if (oldFile.existsSync()) {
+                oldFile.renameSync(
+                  '${db.directory}/${schema.name}.col_${i - 1}$ext',
+                );
+              }
             }
           }
         }
@@ -2912,11 +3690,20 @@ END;
         // Evict table from cache
         db.cache.evictTableSync(rowTable.filePath);
 
-        // Delete original file
+        // Delete original file and stale crypto sidecars
         if (db.directory != ':memory:' && !identical(0, 0.0)) {
-          final file = File(rowTable.filePath);
-          if (file.existsSync()) {
-            file.deleteSync();
+          for (final ext in const ['', '.iv', '.auth', '.pgj']) {
+            final sidePath = ext.isEmpty
+                ? rowTable.filePath
+                : (rowTable.filePath.endsWith('.db')
+                    ? '${rowTable.filePath.substring(0, rowTable.filePath.length - 3)}$ext'
+                    : '${rowTable.filePath}$ext');
+            final file = File(sidePath);
+            if (file.existsSync()) {
+              try {
+                file.deleteSync();
+              } catch (_) {}
+            }
           }
         }
 
@@ -2942,6 +3729,13 @@ END;
       _insertClosuresCache.clear();
       _schemaKeyToIndexCache.clear();
       _rowTableCache.remove(tableName);
+      _colTableCache.remove(tableName);
+      _hnswCache.clear();
+      _dirtyHnswIndexes.clear();
+
+      // Rebuild remaining indexes so pointers match newly written physical slots.
+      db.rebuildIndexesForTableSync(tableName);
+      db.notifyTableMutated(tableName);
 
       return QueryResult(
         columns: [],

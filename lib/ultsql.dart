@@ -53,11 +53,18 @@ export 'src/engine/fdw/fdw_manager.dart'
     show FdwManager, Rfc4180Parser;
 export 'src/engine/storage/universal_file_adapter.dart'
     show UniversalFileAdapter;
+export 'src/engine/storage/wal_recovery.dart'
+    show WalRecord, WalFrameReader, WalRecoveryEngine;
+export 'src/engine/storage/audit_logger.dart' show AuditLogger;
 export 'src/engine/network/raft_cluster.dart'
     show
         RaftClusterNode,
         RaftNodeRole,
         RaftLogEntry,
+        RequestVoteArgs,
+        RequestVoteReply,
+        AppendEntriesArgs,
+        AppendEntriesReply,
         RaftTransport,
         InMemoryRaftTransport,
         TwoPhaseCommitCoordinator;

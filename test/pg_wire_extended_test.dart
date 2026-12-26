@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -11,7 +10,7 @@ void main() {
   test('PgWireServer handles SSLRequest and extended protocol', () async {
     final db = Database(':memory:');
     await db.init();
-    final server = PgWireServer(db, port: 5434);
+    final server = PgWireServer(db, port: 5434, allowInsecureNoAuth: true);
     await server.start();
 
     final socket = await Socket.connect('127.0.0.1', 5434);

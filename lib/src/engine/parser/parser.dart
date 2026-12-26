@@ -656,6 +656,34 @@ class Parser {
           isMaterialized: isMaterialized,
           ifExists: ifExists,
         );
+      } else if (_check(TokenType.identifier) &&
+          _peek().lexeme.toLowerCase() == 'user') {
+        _advance();
+        bool ifExists = false;
+        if (_match([TokenType.ifKeyword])) {
+          if (_match([TokenType.existsKeyword])) {
+            ifExists = true;
+          }
+        } else if (_check(TokenType.identifier) &&
+            _peek().lexeme.toLowerCase() == 'if') {
+          _advance();
+          if (_check(TokenType.identifier) &&
+              _peek().lexeme.toLowerCase() == 'exists') {
+            _advance();
+            ifExists = true;
+          }
+        }
+        String username;
+        if (_check(TokenType.stringLiteral)) {
+          username = _consume(TokenType.stringLiteral, '').lexeme;
+        } else {
+          username = _consume(
+            TokenType.identifier,
+            "Expected username after 'DROP USER'.",
+          ).lexeme;
+        }
+        if (_check(TokenType.semicolon)) _advance();
+        return DropUserStmt(username, ifExists: ifExists);
       }
     }
     if (_check(TokenType.identifier) &&
@@ -733,6 +761,42 @@ class Parser {
       return TruncateTableStmt(tableNameToken.lexeme);
     }
     if (_match([TokenType.alterKeyword])) {
+      if (_check(TokenType.identifier) &&
+          _peek().lexeme.toLowerCase() == 'user') {
+        _advance();
+        String username;
+        if (_check(TokenType.stringLiteral)) {
+          username = _consume(TokenType.stringLiteral, '').lexeme;
+        } else {
+          username = _consume(
+            TokenType.identifier,
+            "Expected username after 'ALTER USER'.",
+          ).lexeme;
+        }
+        if (_match([TokenType.withKeyword])) {
+          if (!_matchWord('password')) {
+            throw Exception("Expected 'PASSWORD' after 'WITH' in ALTER USER.");
+          }
+        } else if (_matchWord('identified')) {
+          if (!_match([TokenType.by])) {
+            throw Exception("Expected 'BY' after 'IDENTIFIED' in ALTER USER.");
+          }
+        } else {
+          throw Exception("Expected 'WITH PASSWORD' or 'IDENTIFIED BY' in ALTER USER.");
+        }
+        final password = _consume(
+          TokenType.stringLiteral,
+          "Expected password string literal in ALTER USER.",
+        ).lexeme;
+        bool? isAdmin;
+        if (_matchWord('admin') || _matchWord('superuser')) {
+          isAdmin = true;
+        } else if (_matchWord('noadmin') || _matchWord('nosuperuser')) {
+          isAdmin = false;
+        }
+        if (_check(TokenType.semicolon)) _advance();
+        return AlterUserStmt(username, password, isAdmin: isAdmin);
+      }
       return _parseAlterTableStatement();
     }
     if (_match([TokenType.explain])) {
@@ -1034,8 +1098,27 @@ class Parser {
         ).lexeme;
       }
 
+      String? password;
+      if (_match([TokenType.withKeyword])) {
+        if (!_matchWord('password')) {
+          throw Exception("Expected 'PASSWORD' after 'WITH' in SET USER statement.");
+        }
+        password = _consume(
+          TokenType.stringLiteral,
+          "Expected password string literal in SET USER statement.",
+        ).lexeme;
+      } else if (_matchWord('identified')) {
+        if (!_match([TokenType.by])) {
+          throw Exception("Expected 'BY' after 'IDENTIFIED' in SET USER statement.");
+        }
+        password = _consume(
+          TokenType.stringLiteral,
+          "Expected password string literal in SET USER statement.",
+        ).lexeme;
+      }
+
       if (_check(TokenType.semicolon)) _advance();
-      return SetUserStmt(username);
+      return SetUserStmt(username, password: password);
     } else if (nextLexeme == 'engine_option') {
       _advance(); // Consume engine_option token
       final optionName = _consume(
@@ -1099,6 +1182,41 @@ class Parser {
   }
 
   Stmt _parseCreateStatement() {
+    if (_check(TokenType.identifier) &&
+        _peek().lexeme.toLowerCase() == 'user') {
+      _advance();
+      String username;
+      if (_check(TokenType.stringLiteral)) {
+        username = _consume(TokenType.stringLiteral, '').lexeme;
+      } else {
+        username = _consume(
+          TokenType.identifier,
+          "Expected username after 'CREATE USER'.",
+        ).lexeme;
+      }
+      if (_match([TokenType.withKeyword])) {
+        if (!_matchWord('password')) {
+          throw Exception("Expected 'PASSWORD' after 'WITH' in CREATE USER.");
+        }
+      } else if (_matchWord('identified')) {
+        if (!_match([TokenType.by])) {
+          throw Exception("Expected 'BY' after 'IDENTIFIED' in CREATE USER.");
+        }
+      } else {
+        throw Exception("Expected 'WITH PASSWORD' or 'IDENTIFIED BY' in CREATE USER.");
+      }
+      final password = _consume(
+        TokenType.stringLiteral,
+        "Expected password string literal in CREATE USER.",
+      ).lexeme;
+      bool isAdmin = false;
+      if (_matchWord('admin') || _matchWord('superuser')) {
+        isAdmin = true;
+      }
+      if (_check(TokenType.semicolon)) _advance();
+      return CreateUserStmt(username, password, isAdmin: isAdmin);
+    }
+
     if (_match([TokenType.triggerKeyword])) {
       final startIdx = _current - 2; // Since 'create' and 'trigger' are matched
       final nameToken = _consume(

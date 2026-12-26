@@ -7,6 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
+const crypto = require('crypto');
 const child_process = require('child_process');
 
 /**
@@ -117,6 +118,7 @@ class UltSQLClient {
     this.options = options;
     this.autoStart = options.auto_start !== undefined ? options.auto_start : (options.autoStart || false);
     this.passphrase = options.passphrase || null;
+    this.authToken = options.authToken || options.auth_token || process.env.ULTSQL_AUTH_TOKEN || null;
     this.timeoutMs = options.timeout || 10000;
     this.binaryPath = options.binaryPath || null;
     this.quiet = options.quiet || false;
@@ -182,6 +184,7 @@ class UltSQLClient {
         this._child = existing.child;
         this.host = existing.host;
         this.port = existing.port;
+        this.authToken = existing.authToken;
         this.baseUrl = `http://${this.host}:${this.port}`;
         return;
       }
@@ -192,11 +195,15 @@ class UltSQLClient {
       this.port = await findFreePort(this.host);
     }
     this.baseUrl = `http://${this.host}:${this.port}`;
+    if (!this.authToken) {
+      this.authToken = crypto.randomBytes(24).toString('hex');
+    }
 
     const serverEntry = {
       child: null,
       host: this.host,
       port: this.port,
+      authToken: this.authToken,
       refCount: 1,
       startPromise: null,
     };
@@ -204,13 +211,15 @@ class UltSQLClient {
 
     const binPath = this.binaryPath || getBinaryPath();
     const args = ['serve', '--host', this.host, '--port', String(this.port), '--db', this.dbPath];
+    const spawnEnv = { ...process.env, ULTSQL_AUTH_TOKEN: this.authToken };
     if (this.passphrase) {
-      args.push('--password', this.passphrase);
+      spawnEnv.ULTSQL_PASSPHRASE = this.passphrase;
     }
 
     const child = child_process.spawn(binPath, args, {
       stdio: ['ignore', 'ignore', 'pipe'],
       windowsHide: true,
+      env: spawnEnv,
     });
 
     let stderrOutput = '';
@@ -231,7 +240,8 @@ class UltSQLClient {
 
       try {
         const res = await new Promise((resolve, reject) => {
-          const req = http.get(`http://${this.host}:${this.port}/`, { timeout: 400 }, (res) => {
+          const headers = this.authToken ? { Authorization: `Bearer ${this.authToken}` } : {};
+          const req = http.get(`http://${this.host}:${this.port}/`, { timeout: 400, headers }, (res) => {
             let body = '';
             res.on('data', chunk => body += chunk);
             res.on('end', () => {
@@ -300,7 +310,8 @@ class UltSQLClient {
     try {
       if (this.baseUrl) {
         const res = await new Promise((resolve, reject) => {
-          const req = http.get(`${this.baseUrl}/`, { timeout: 800 }, (res) => {
+          const headers = this.authToken ? { Authorization: `Bearer ${this.authToken}` } : {};
+          const req = http.get(`${this.baseUrl}/`, { timeout: 800, headers }, (res) => {
             let body = '';
             res.on('data', chunk => body += chunk);
             res.on('end', () => {
@@ -344,15 +355,17 @@ class UltSQLClient {
 
     return new Promise((resolve, reject) => {
       const payload = JSON.stringify({ sql: sqlQuery });
+      const headers = {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload)
+      };
+      if (this.authToken) headers.Authorization = `Bearer ${this.authToken}`;
       const req = http.request({
         hostname: this.host,
         port: this.port,
         path: '/query',
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(payload)
-        }
+        headers
       }, (res) => {
         let data = '';
         res.on('data', chunk => data += chunk);
@@ -379,7 +392,8 @@ class UltSQLClient {
     await this._ensureServer();
 
     return new Promise((resolve, reject) => {
-      http.get(`${this.baseUrl}/${tableName}`, (res) => {
+      const headers = this.authToken ? { Authorization: `Bearer ${this.authToken}` } : {};
+      http.get(`${this.baseUrl}/${tableName}`, { headers }, (res) => {
         let data = '';
         res.on('data', chunk => data += chunk);
         res.on('end', () => {
@@ -399,15 +413,17 @@ class UltSQLClient {
 
     return new Promise((resolve, reject) => {
       const payload = JSON.stringify(recordObject);
+      const headers = {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload)
+      };
+      if (this.authToken) headers.Authorization = `Bearer ${this.authToken}`;
       const req = http.request({
         hostname: this.host,
         port: this.port,
         path: `/${tableName}`,
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(payload)
-        }
+        headers
       }, (res) => {
         let data = '';
         res.on('data', chunk => data += chunk);
@@ -431,15 +447,17 @@ class UltSQLClient {
 
     return new Promise((resolve, reject) => {
       const payload = JSON.stringify(recordsArray);
+      const headers = {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload)
+      };
+      if (this.authToken) headers.Authorization = `Bearer ${this.authToken}`;
       const req = http.request({
         hostname: this.host,
         port: this.port,
         path: `/${tableName}/batch`,
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(payload)
-        }
+        headers
       }, (res) => {
         let data = '';
         res.on('data', chunk => data += chunk);
@@ -462,11 +480,13 @@ class UltSQLClient {
     await this._ensureServer();
 
     return new Promise((resolve, reject) => {
+      const headers = this.authToken ? { Authorization: `Bearer ${this.authToken}` } : {};
       const req = http.request({
         hostname: this.host,
         port: this.port,
         path: `/${tableName}`,
-        method: 'DELETE'
+        method: 'DELETE',
+        headers
       }, (res) => {
         let data = '';
         res.on('data', chunk => data += chunk);
@@ -488,7 +508,8 @@ class UltSQLClient {
     await this._ensureServer();
 
     return new Promise((resolve, reject) => {
-      http.get(`${this.baseUrl}/openapi.json`, (res) => {
+      const headers = this.authToken ? { Authorization: `Bearer ${this.authToken}` } : {};
+      http.get(`${this.baseUrl}/openapi.json`, { headers }, (res) => {
         let data = '';
         res.on('data', chunk => data += chunk);
         res.on('end', () => {

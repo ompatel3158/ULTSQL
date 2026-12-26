@@ -1,7 +1,27 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
+import 'package:crypto/crypto.dart';
+import '../cache/crypto_security.dart';
 
 enum RaftNodeRole { follower, candidate, leader }
+
+String _hmacHex(String secret, String payload) {
+  return Hmac(sha256, utf8.encode(secret))
+      .convert(utf8.encode(payload))
+      .toString();
+}
+
+bool _verifyHmacHex(String secret, String payload, String? signatureHex) {
+  if (signatureHex == null || signatureHex.isEmpty) return false;
+  final expected = _hmacHex(secret, payload);
+  return CryptoSecurity.constantTimeEquals(
+    utf8.encode(expected),
+    utf8.encode(signatureHex),
+  );
+}
 
 class RaftLogEntry {
   final int term;
@@ -32,19 +52,35 @@ class RequestVoteArgs {
   final String candidateId;
   final int lastLogIndex;
   final int lastLogTerm;
+  final String? signature;
 
   RequestVoteArgs({
     required this.term,
     required this.candidateId,
     required this.lastLogIndex,
     required this.lastLogTerm,
+    this.signature,
   });
+
+  String canonicalPayload() => 'RV|$term|$candidateId|$lastLogIndex|$lastLogTerm';
+
+  RequestVoteArgs signed(String secret) => RequestVoteArgs(
+    term: term,
+    candidateId: candidateId,
+    lastLogIndex: lastLogIndex,
+    lastLogTerm: lastLogTerm,
+    signature: _hmacHex(secret, canonicalPayload()),
+  );
+
+  bool verifySignature(String secret) =>
+      _verifyHmacHex(secret, canonicalPayload(), signature);
 
   Map<String, dynamic> toJson() => {
     'term': term,
     'candidateId': candidateId,
     'lastLogIndex': lastLogIndex,
     'lastLogTerm': lastLogTerm,
+    if (signature != null) 'signature': signature,
   };
 
   factory RequestVoteArgs.fromJson(Map<String, dynamic> json) =>
@@ -53,24 +89,43 @@ class RequestVoteArgs {
         candidateId: json['candidateId'] as String,
         lastLogIndex: (json['lastLogIndex'] as num).toInt(),
         lastLogTerm: (json['lastLogTerm'] as num).toInt(),
+        signature: json['signature'] as String?,
       );
 }
 
 class RequestVoteReply {
   final int term;
   final bool voteGranted;
+  final String? signature;
 
-  RequestVoteReply({required this.term, required this.voteGranted});
+  RequestVoteReply({
+    required this.term,
+    required this.voteGranted,
+    this.signature,
+  });
+
+  String canonicalPayload() => 'RVR|$term|$voteGranted';
+
+  RequestVoteReply signed(String secret) => RequestVoteReply(
+    term: term,
+    voteGranted: voteGranted,
+    signature: _hmacHex(secret, canonicalPayload()),
+  );
+
+  bool verifySignature(String secret) =>
+      _verifyHmacHex(secret, canonicalPayload(), signature);
 
   Map<String, dynamic> toJson() => {
     'term': term,
     'voteGranted': voteGranted,
+    if (signature != null) 'signature': signature,
   };
 
   factory RequestVoteReply.fromJson(Map<String, dynamic> json) =>
       RequestVoteReply(
         term: (json['term'] as num).toInt(),
         voteGranted: json['voteGranted'] as bool,
+        signature: json['signature'] as String?,
       );
 }
 
@@ -81,6 +136,7 @@ class AppendEntriesArgs {
   final int prevLogTerm;
   final List<RaftLogEntry> entries;
   final int leaderCommit;
+  final String? signature;
 
   AppendEntriesArgs({
     required this.term,
@@ -89,7 +145,24 @@ class AppendEntriesArgs {
     required this.prevLogTerm,
     required this.entries,
     required this.leaderCommit,
+    this.signature,
   });
+
+  String canonicalPayload() =>
+      'AE|$term|$leaderId|$prevLogIndex|$prevLogTerm|$leaderCommit|${jsonEncode(entries.map((e) => e.toJson()).toList())}';
+
+  AppendEntriesArgs signed(String secret) => AppendEntriesArgs(
+    term: term,
+    leaderId: leaderId,
+    prevLogIndex: prevLogIndex,
+    prevLogTerm: prevLogTerm,
+    entries: entries,
+    leaderCommit: leaderCommit,
+    signature: _hmacHex(secret, canonicalPayload()),
+  );
+
+  bool verifySignature(String secret) =>
+      _verifyHmacHex(secret, canonicalPayload(), signature);
 
   Map<String, dynamic> toJson() => {
     'term': term,
@@ -98,6 +171,7 @@ class AppendEntriesArgs {
     'prevLogTerm': prevLogTerm,
     'entries': entries.map((e) => e.toJson()).toList(),
     'leaderCommit': leaderCommit,
+    if (signature != null) 'signature': signature,
   };
 
   factory AppendEntriesArgs.fromJson(Map<String, dynamic> json) =>
@@ -110,6 +184,7 @@ class AppendEntriesArgs {
             .map((e) => RaftLogEntry.fromJson(e as Map<String, dynamic>))
             .toList(),
         leaderCommit: (json['leaderCommit'] as num).toInt(),
+        signature: json['signature'] as String?,
       );
 }
 
@@ -117,17 +192,32 @@ class AppendEntriesReply {
   final int term;
   final bool success;
   final int matchIndex;
+  final String? signature;
 
   AppendEntriesReply({
     required this.term,
     required this.success,
     required this.matchIndex,
+    this.signature,
   });
+
+  String canonicalPayload() => 'AER|$term|$success|$matchIndex';
+
+  AppendEntriesReply signed(String secret) => AppendEntriesReply(
+    term: term,
+    success: success,
+    matchIndex: matchIndex,
+    signature: _hmacHex(secret, canonicalPayload()),
+  );
+
+  bool verifySignature(String secret) =>
+      _verifyHmacHex(secret, canonicalPayload(), signature);
 
   Map<String, dynamic> toJson() => {
     'term': term,
     'success': success,
     'matchIndex': matchIndex,
+    if (signature != null) 'signature': signature,
   };
 
   factory AppendEntriesReply.fromJson(Map<String, dynamic> json) =>
@@ -135,6 +225,7 @@ class AppendEntriesReply {
         term: (json['term'] as num).toInt(),
         success: json['success'] as bool,
         matchIndex: (json['matchIndex'] as num).toInt(),
+        signature: json['signature'] as String?,
       );
 }
 
@@ -225,12 +316,17 @@ class RaftNode {
   }
 }
 
-/// Distributed Raft Consensus Engine Node
+/// Distributed Raft Consensus Engine Node with optional durable state persistence
+/// and HMAC-SHA256 RPC authentication.
 class RaftClusterNode {
   final String nodeId;
   final List<String> peers;
   final RaftTransport transport;
   final void Function(RaftLogEntry entry)? onStateCommitted;
+  final String? persistPath;
+  final String? clusterSecret;
+  final Uint8List? encryptionKey;
+  final Uint8List? authKey;
 
   RaftNodeRole role = RaftNodeRole.follower;
   int currentTerm = 0;
@@ -252,15 +348,91 @@ class RaftClusterNode {
     required this.peers,
     required this.transport,
     this.onStateCommitted,
+    this.persistPath,
+    this.clusterSecret,
+    this.encryptionKey,
+    this.authKey,
   });
 
+  bool get _hasSecret => clusterSecret != null && clusterSecret!.isNotEmpty;
+
+  /// Persists `{currentTerm, votedFor, commitIndex, log}` atomically to [persistPath].
+  void saveStateSync() {
+    final path = persistPath;
+    if (path == null || path.isEmpty || identical(0, 0.0)) return;
+    final file = File(path);
+    if (!file.parent.existsSync()) {
+      file.parent.createSync(recursive: true);
+    }
+    final payload = Uint8List.fromList(
+      utf8.encode(
+        jsonEncode({
+          'nodeId': nodeId,
+          'currentTerm': currentTerm,
+          'votedFor': votedFor,
+          'commitIndex': commitIndex,
+          'log': log.map((e) => e.toJson()).toList(),
+        }),
+      ),
+    );
+    final tmpFile = File('$path.tmp');
+    final bytes = (encryptionKey != null && authKey != null)
+        ? CryptoSecurity.encryptEnvelopeBytes(
+            payload,
+            encryptionKey!,
+            authKey!,
+            'raft:state',
+          )
+        : payload;
+    tmpFile.writeAsBytesSync(bytes, flush: true);
+    try {
+      if (file.existsSync()) file.deleteSync();
+      tmpFile.renameSync(path);
+    } catch (_) {
+      file.writeAsBytesSync(bytes, flush: true);
+      try {
+        if (tmpFile.existsSync()) tmpFile.deleteSync();
+      } catch (_) {}
+    }
+  }
+
+  /// Loads durable Raft term/vote/log state from [persistPath] if present.
+  void loadStateSync() {
+    final path = persistPath;
+    if (path == null || path.isEmpty || identical(0, 0.0)) return;
+    final file = File(path);
+    if (!file.existsSync()) return;
+    final raw = file.readAsBytesSync();
+    final plain = (encryptionKey != null && authKey != null)
+        ? CryptoSecurity.decryptEnvelopeBytes(
+            raw,
+            encryptionKey!,
+            authKey!,
+            'raft:state',
+            filePath: path,
+          )
+        : raw;
+    final data = jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
+    currentTerm = (data['currentTerm'] as num?)?.toInt() ?? 0;
+    votedFor = data['votedFor'] as String?;
+    commitIndex = (data['commitIndex'] as num?)?.toInt() ?? 0;
+    log.clear();
+    final entries = data['log'] as List? ?? const [];
+    for (final e in entries) {
+      log.add(RaftLogEntry.fromJson(Map<String, dynamic>.from(e as Map)));
+    }
+    if (commitIndex > log.length) commitIndex = log.length;
+  }
+
   void start() {
+    loadStateSync();
     _resetElectionTimer();
   }
 
   void stop() {
     _electionTimer?.cancel();
     _heartbeatTimer?.cancel();
+    saveStateSync();
   }
 
   int get lastLogIndex => log.isEmpty ? 0 : log.last.index;
@@ -268,7 +440,6 @@ class RaftClusterNode {
 
   void _resetElectionTimer() {
     _electionTimer?.cancel();
-    // Randomized election timeout between 150ms and 300ms
     final timeoutMs = 150 + _rng.nextInt(150);
     _electionTimer = Timer(Duration(milliseconds: timeoutMs), _startElection);
   }
@@ -277,22 +448,31 @@ class RaftClusterNode {
     role = RaftNodeRole.candidate;
     currentTerm++;
     votedFor = nodeId;
+    saveStateSync();
     int votesGranted = 1; // Vote for self
     _resetElectionTimer();
 
-    final args = RequestVoteArgs(
+    final baseArgs = RequestVoteArgs(
       term: currentTerm,
       candidateId: nodeId,
       lastLogIndex: lastLogIndex,
       lastLogTerm: lastLogTerm,
     );
+    final args = _hasSecret ? baseArgs.signed(clusterSecret!) : baseArgs;
 
-    final futures = peers.map((p) => transport.sendRequestVote(p, args));
+    final futures = peers.map(
+      (p) => transport
+          .sendRequestVote(p, args)
+          .catchError((_) => RequestVoteReply(term: currentTerm, voteGranted: false)),
+    );
     final replies = await Future.wait(futures);
 
     if (role != RaftNodeRole.candidate) return;
 
     for (final reply in replies) {
+      if (_hasSecret && !reply.verifySignature(clusterSecret!)) {
+        continue;
+      }
       if (reply.term > currentTerm) {
         _becomeFollower(reply.term);
         return;
@@ -330,6 +510,7 @@ class RaftClusterNode {
     role = RaftNodeRole.follower;
     currentTerm = term;
     votedFor = null;
+    saveStateSync();
     _heartbeatTimer?.cancel();
     _resetElectionTimer();
   }
@@ -348,7 +529,7 @@ class RaftClusterNode {
       final entriesToSend =
           pNext <= log.length ? log.sublist(pNext - 1) : <RaftLogEntry>[];
 
-      final args = AppendEntriesArgs(
+      final baseArgs = AppendEntriesArgs(
         term: currentTerm,
         leaderId: nodeId,
         prevLogIndex: prevIndex,
@@ -356,8 +537,12 @@ class RaftClusterNode {
         entries: entriesToSend,
         leaderCommit: commitIndex,
       );
+      final args = _hasSecret ? baseArgs.signed(clusterSecret!) : baseArgs;
 
       transport.sendAppendEntries(peer, args).then((reply) {
+        if (_hasSecret && !reply.verifySignature(clusterSecret!)) {
+          return;
+        }
         if (reply.term > currentTerm) {
           _becomeFollower(reply.term);
           return;
@@ -371,7 +556,7 @@ class RaftClusterNode {
             nextIndex[peer] = max(1, (nextIndex[peer] ?? 1) - 1);
           }
         }
-      });
+      }).catchError((_) {});
     }
   }
 
@@ -380,6 +565,7 @@ class RaftClusterNode {
 
     final totalNodes = peers.length + 1;
     final quorum = (totalNodes ~/ 2) + 1;
+    bool changed = false;
 
     for (int n = commitIndex + 1; n <= log.length; n++) {
       if (log[n - 1].term == currentTerm) {
@@ -391,10 +577,12 @@ class RaftClusterNode {
         }
         if (matchCount >= quorum) {
           commitIndex = n;
+          changed = true;
           _applyLogEntries();
         }
       }
     }
+    if (changed) saveStateSync();
   }
 
   void _applyLogEntries() {
@@ -407,13 +595,27 @@ class RaftClusterNode {
     }
   }
 
+  RequestVoteReply _signVoteReply(RequestVoteReply reply) =>
+      _hasSecret ? reply.signed(clusterSecret!) : reply;
+
+  AppendEntriesReply _signAppendReply(AppendEntriesReply reply) =>
+      _hasSecret ? reply.signed(clusterSecret!) : reply;
+
   RequestVoteReply handleRequestVote(RequestVoteArgs args) {
+    if (_hasSecret && !args.verifySignature(clusterSecret!)) {
+      return _signVoteReply(
+        RequestVoteReply(term: currentTerm, voteGranted: false),
+      );
+    }
+
     if (args.term > currentTerm) {
       _becomeFollower(args.term);
     }
 
     if (args.term < currentTerm) {
-      return RequestVoteReply(term: currentTerm, voteGranted: false);
+      return _signVoteReply(
+        RequestVoteReply(term: currentTerm, voteGranted: false),
+      );
     }
 
     final canVote = (votedFor == null || votedFor == args.candidateId);
@@ -422,19 +624,36 @@ class RaftClusterNode {
 
     if (canVote && isUpToDate) {
       votedFor = args.candidateId;
+      saveStateSync();
       _resetElectionTimer();
-      return RequestVoteReply(term: currentTerm, voteGranted: true);
+      return _signVoteReply(
+        RequestVoteReply(term: currentTerm, voteGranted: true),
+      );
     }
 
-    return RequestVoteReply(term: currentTerm, voteGranted: false);
+    return _signVoteReply(
+      RequestVoteReply(term: currentTerm, voteGranted: false),
+    );
   }
 
   AppendEntriesReply handleAppendEntries(AppendEntriesArgs args) {
+    if (_hasSecret && !args.verifySignature(clusterSecret!)) {
+      return _signAppendReply(
+        AppendEntriesReply(
+          term: currentTerm,
+          success: false,
+          matchIndex: lastLogIndex,
+        ),
+      );
+    }
+
     if (args.term < currentTerm) {
-      return AppendEntriesReply(
-        term: currentTerm,
-        success: false,
-        matchIndex: lastLogIndex,
+      return _signAppendReply(
+        AppendEntriesReply(
+          term: currentTerm,
+          success: false,
+          matchIndex: lastLogIndex,
+        ),
       );
     }
 
@@ -444,25 +663,28 @@ class RaftClusterNode {
 
     _resetElectionTimer();
 
-    // Check log consistency at prevLogIndex
     if (args.prevLogIndex > 0) {
       if (log.length < args.prevLogIndex) {
-        return AppendEntriesReply(
-          term: currentTerm,
-          success: false,
-          matchIndex: log.length,
+        return _signAppendReply(
+          AppendEntriesReply(
+            term: currentTerm,
+            success: false,
+            matchIndex: log.length,
+          ),
         );
       }
       if (log[args.prevLogIndex - 1].term != args.prevLogTerm) {
-        return AppendEntriesReply(
-          term: currentTerm,
-          success: false,
-          matchIndex: args.prevLogIndex - 1,
+        return _signAppendReply(
+          AppendEntriesReply(
+            term: currentTerm,
+            success: false,
+            matchIndex: args.prevLogIndex - 1,
+          ),
         );
       }
     }
 
-    // Append entries not already in the log
+    bool logChanged = false;
     int insertIndex = args.prevLogIndex;
     for (final entry in args.entries) {
       insertIndex++;
@@ -470,21 +692,27 @@ class RaftClusterNode {
         if (log[insertIndex - 1].term != entry.term) {
           log.removeRange(insertIndex - 1, log.length);
           log.add(entry);
+          logChanged = true;
         }
       } else {
         log.add(entry);
+        logChanged = true;
       }
     }
 
     if (args.leaderCommit > commitIndex) {
       commitIndex = min(args.leaderCommit, log.length);
+      logChanged = true;
       _applyLogEntries();
     }
+    if (logChanged) saveStateSync();
 
-    return AppendEntriesReply(
-      term: currentTerm,
-      success: true,
-      matchIndex: log.length,
+    return _signAppendReply(
+      AppendEntriesReply(
+        term: currentTerm,
+        success: true,
+        matchIndex: log.length,
+      ),
     );
   }
 
@@ -504,6 +732,7 @@ class RaftClusterNode {
       command: command,
     );
     log.add(entry);
+    saveStateSync();
 
     // Broadcast immediately to followers
     _sendHeartbeats();

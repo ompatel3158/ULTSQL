@@ -1,10 +1,8 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ultsql/src/engine/network/pg_wire_server.dart';
-import 'package:ultsql/src/engine/storage/catalog.dart';
 import 'package:ultsql/src/engine/executor/interpreter.dart';
 
 void main() {
@@ -33,7 +31,7 @@ void main() {
     final db = Database(dbDir);
     await db.init();
     
-    final server = PgWireServer(db, port: 5435);
+    final server = PgWireServer(db, port: 5435, allowInsecureNoAuth: true);
     await server.start();
 
     const int numClients = 10;

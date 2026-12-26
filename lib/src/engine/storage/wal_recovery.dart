@@ -7,23 +7,255 @@ import '../storage/catalog.dart';
 
 class WalRecord {
   final int
-  type; // 1 = START_TX, 2 = PAGE_RECORD, 3 = COMMIT_TX, 4 = SAVEPOINT, 5 = CHECKPOINT
+  type; // 1 = START_TX, 2 = PAGE_RECORD, 3 = COMMIT_TX, 4 = REDO_PAGE_RECORD, 5 = CHECKPOINT, 6 = ENC_PAGE_RECORD, 7 = ENC_REDO_PAGE_RECORD
   final String filePath;
   final int pageId;
+  final Uint8List? ivBefore;
   final Uint8List? beforeData;
+  final Uint8List? ivAfter;
   final Uint8List? afterData;
   final String? extraJson;
   final int checksum;
+  final bool crcValid;
 
   WalRecord({
     required this.type,
     this.filePath = '',
     this.pageId = 0,
+    this.ivBefore,
     this.beforeData,
+    this.ivAfter,
     this.afterData,
     this.extraJson,
     required this.checksum,
+    this.crcValid = true,
   });
+}
+
+/// Shared strict WAL wire-format decoder used by crash recovery and replication.
+class WalFrameReader {
+  static ({List<WalRecord> records, bool hasCorruptedRecords}) readAll(
+    Uint8List bytes, {
+    int pageSize = 4096,
+  }) {
+    final records = <WalRecord>[];
+    bool hasCorrupted = false;
+    int offset = 0;
+
+    while (offset < bytes.length) {
+      final type = bytes[offset];
+      offset += 1;
+
+      if (type == 1) {
+        // START_TX: [u32 jsonLen][jsonBytes][u32 crc32]
+        if (offset + 4 > bytes.length) {
+          hasCorrupted = true;
+          break;
+        }
+        final jsonLen = ByteData.sublistView(bytes, offset, offset + 4)
+            .getUint32(0, Endian.big);
+        offset += 4;
+        if (jsonLen < 0 || offset + jsonLen + 4 > bytes.length) {
+          hasCorrupted = true;
+          break;
+        }
+        final jsonBytes = bytes.sublist(offset, offset + jsonLen);
+        offset += jsonLen;
+        final storedCrc = ByteData.sublistView(bytes, offset, offset + 4)
+            .getUint32(0, Endian.big);
+        offset += 4;
+        final computedCrc = Crc32.compute(jsonBytes);
+        if (storedCrc != computedCrc) {
+          hasCorrupted = true;
+          break;
+        }
+        records.add(
+          WalRecord(
+            type: 1,
+            extraJson: utf8.decode(jsonBytes),
+            checksum: computedCrc,
+          ),
+        );
+      } else if (type == 2) {
+        // PAGE_RECORD: [u32 pathLen][u32 pageId][pathBytes][before][after][u32 crc32]
+        if (offset + 8 > bytes.length) {
+          hasCorrupted = true;
+          break;
+        }
+        final pathLen = ByteData.sublistView(bytes, offset, offset + 4)
+            .getUint32(0, Endian.big);
+        final pageId = ByteData.sublistView(bytes, offset + 4, offset + 8)
+            .getUint32(0, Endian.big);
+        offset += 8;
+        if (pathLen < 0 || offset + pathLen + pageSize * 2 + 4 > bytes.length) {
+          hasCorrupted = true;
+          break;
+        }
+        final filePath = utf8.decode(bytes.sublist(offset, offset + pathLen));
+        offset += pathLen;
+        final beforeData =
+            Uint8List.fromList(bytes.sublist(offset, offset + pageSize));
+        offset += pageSize;
+        final afterData =
+            Uint8List.fromList(bytes.sublist(offset, offset + pageSize));
+        offset += pageSize;
+        final storedCrc = ByteData.sublistView(bytes, offset, offset + 4)
+            .getUint32(0, Endian.big);
+        offset += 4;
+        final computedCrc = Crc32.compute(afterData);
+        final ok = storedCrc == computedCrc;
+        if (!ok) hasCorrupted = true;
+        records.add(
+          WalRecord(
+            type: 2,
+            filePath: filePath,
+            pageId: pageId,
+            beforeData: beforeData,
+            afterData: afterData,
+            checksum: computedCrc,
+            crcValid: ok,
+          ),
+        );
+      } else if (type == 4) {
+        // REDO_PAGE_RECORD: [u32 pathLen][u32 pageId][pathBytes][after][u32 crc32]
+        if (offset + 8 > bytes.length) {
+          hasCorrupted = true;
+          break;
+        }
+        final pathLen = ByteData.sublistView(bytes, offset, offset + 4)
+            .getUint32(0, Endian.big);
+        final pageId = ByteData.sublistView(bytes, offset + 4, offset + 8)
+            .getUint32(0, Endian.big);
+        offset += 8;
+        if (pathLen < 0 || offset + pathLen + pageSize + 4 > bytes.length) {
+          hasCorrupted = true;
+          break;
+        }
+        final filePath = utf8.decode(bytes.sublist(offset, offset + pathLen));
+        offset += pathLen;
+        final afterData =
+            Uint8List.fromList(bytes.sublist(offset, offset + pageSize));
+        offset += pageSize;
+        final storedCrc = ByteData.sublistView(bytes, offset, offset + 4)
+            .getUint32(0, Endian.big);
+        offset += 4;
+        final computedCrc = Crc32.compute(afterData);
+        final ok = storedCrc == computedCrc;
+        if (!ok) hasCorrupted = true;
+        records.add(
+          WalRecord(
+            type: 4,
+            filePath: filePath,
+            pageId: pageId,
+            afterData: afterData,
+            checksum: computedCrc,
+            crcValid: ok,
+          ),
+        );
+      } else if (type == 6) {
+        // ENCRYPTED_PAGE_RECORD: [u32 pathLen][u32 pageId][pathBytes][ivBefore 16][before][ivAfter 16][after][u32 crc32]
+        if (offset + 8 > bytes.length) {
+          hasCorrupted = true;
+          break;
+        }
+        final pathLen = ByteData.sublistView(bytes, offset, offset + 4)
+            .getUint32(0, Endian.big);
+        final pageId = ByteData.sublistView(bytes, offset + 4, offset + 8)
+            .getUint32(0, Endian.big);
+        offset += 8;
+        if (pathLen < 0 ||
+            offset + pathLen + (16 + pageSize) * 2 + 4 > bytes.length) {
+          hasCorrupted = true;
+          break;
+        }
+        final filePath = utf8.decode(bytes.sublist(offset, offset + pathLen));
+        offset += pathLen;
+        final ivBefore = Uint8List.fromList(bytes.sublist(offset, offset + 16));
+        offset += 16;
+        final beforeData =
+            Uint8List.fromList(bytes.sublist(offset, offset + pageSize));
+        offset += pageSize;
+        final ivAfter = Uint8List.fromList(bytes.sublist(offset, offset + 16));
+        offset += 16;
+        final afterData =
+            Uint8List.fromList(bytes.sublist(offset, offset + pageSize));
+        offset += pageSize;
+        final storedCrc = ByteData.sublistView(bytes, offset, offset + 4)
+            .getUint32(0, Endian.big);
+        offset += 4;
+        final crcBuf = BytesBuilder(copy: false)
+          ..add(ivBefore)
+          ..add(ivAfter)
+          ..add(afterData);
+        final computedCrc = Crc32.compute(crcBuf.takeBytes());
+        final ok = storedCrc == computedCrc;
+        if (!ok) hasCorrupted = true;
+        records.add(
+          WalRecord(
+            type: 6,
+            filePath: filePath,
+            pageId: pageId,
+            ivBefore: ivBefore,
+            beforeData: beforeData,
+            ivAfter: ivAfter,
+            afterData: afterData,
+            checksum: computedCrc,
+            crcValid: ok,
+          ),
+        );
+      } else if (type == 7) {
+        // ENCRYPTED_REDO_PAGE_RECORD: [u32 pathLen][u32 pageId][pathBytes][ivAfter 16][after][u32 crc32]
+        if (offset + 8 > bytes.length) {
+          hasCorrupted = true;
+          break;
+        }
+        final pathLen = ByteData.sublistView(bytes, offset, offset + 4)
+            .getUint32(0, Endian.big);
+        final pageId = ByteData.sublistView(bytes, offset + 4, offset + 8)
+            .getUint32(0, Endian.big);
+        offset += 8;
+        if (pathLen < 0 ||
+            offset + pathLen + 16 + pageSize + 4 > bytes.length) {
+          hasCorrupted = true;
+          break;
+        }
+        final filePath = utf8.decode(bytes.sublist(offset, offset + pathLen));
+        offset += pathLen;
+        final ivAfter = Uint8List.fromList(bytes.sublist(offset, offset + 16));
+        offset += 16;
+        final afterData =
+            Uint8List.fromList(bytes.sublist(offset, offset + pageSize));
+        offset += pageSize;
+        final storedCrc = ByteData.sublistView(bytes, offset, offset + 4)
+            .getUint32(0, Endian.big);
+        offset += 4;
+        final crcBuf = BytesBuilder(copy: false)
+          ..add(ivAfter)
+          ..add(afterData);
+        final computedCrc = Crc32.compute(crcBuf.takeBytes());
+        final ok = storedCrc == computedCrc;
+        if (!ok) hasCorrupted = true;
+        records.add(
+          WalRecord(
+            type: 7,
+            filePath: filePath,
+            pageId: pageId,
+            ivAfter: ivAfter,
+            afterData: afterData,
+            checksum: computedCrc,
+            crcValid: ok,
+          ),
+        );
+      } else if (type == 3 || type == 5) {
+        records.add(WalRecord(type: type, checksum: 0));
+      } else {
+        hasCorrupted = true;
+        break;
+      }
+    }
+
+    return (records: records, hasCorruptedRecords: hasCorrupted);
+  }
 }
 
 /// Advanced WAL Crash Recovery & Checkpoint Manager.
@@ -51,8 +283,7 @@ class WalRecoveryEngine {
       '🛡️ [ULTSQL Recovery Engine] Active WAL log detected ($dbDirectory/wal.log). Inspecting...',
     );
     final bytes = walFile.readAsBytesSync();
-    int offset = 0;
-
+    final decoded = WalFrameReader.readAll(bytes, pageSize: pageCache.pageSize);
     int totalRecords = 0;
     int committedTransactions = 0;
     int rolledBackTransactions = 0;
@@ -61,150 +292,30 @@ class WalRecoveryEngine {
     final List<WalRecord> currentTxRecords = [];
     bool txCommitted = false;
 
-    try {
-      while (offset + 5 <= bytes.length) {
-        final type = bytes[offset];
-        offset += 1;
-
-        if (type == 1) {
-          // START_TX
-          if (offset + 4 > bytes.length) break;
-          final jsonLen = ByteData.sublistView(
-            bytes,
-            offset,
-            offset + 4,
-          ).getUint32(0, Endian.big);
-          offset += 4;
-          if (offset + jsonLen > bytes.length) break;
-          final jsonBytes = bytes.sublist(offset, offset + jsonLen);
-          offset += jsonLen;
-          if (offset + 4 > bytes.length) break;
-          final storedCrc = ByteData.sublistView(bytes, offset, offset + 4)
-              .getUint32(0, Endian.big);
-          final computedCrc = Crc32.compute(jsonBytes);
-          if (storedCrc != computedCrc) {
-            throw FormatException(
-              'WAL START_TX checksum mismatch (stored=$storedCrc, computed=$computedCrc)',
-            );
-          }
-          offset += 4;
-          lastCatalogBackup = utf8.decode(jsonBytes);
-          currentTxRecords.clear();
-          txCommitted = false;
-          totalRecords++;
-        } else if (type == 2) {
-          // PAGE_RECORD (undo/redo)
-          if (offset + 8 > bytes.length) break;
-          final pathLen = ByteData.sublistView(
-            bytes,
-            offset,
-            offset + 4,
-          ).getUint32(0, Endian.big);
-          final pageId = ByteData.sublistView(
-            bytes,
-            offset + 4,
-            offset + 8,
-          ).getUint32(0, Endian.big);
-          offset += 8;
-
-          if (offset + pathLen > bytes.length) break;
-          final filePath = utf8.decode(bytes.sublist(offset, offset + pathLen));
-          offset += pathLen;
-
-          final pageSize = pageCache.pageSize;
-          if (offset + (pageSize * 2) + 4 > bytes.length) break;
-
-          final beforeData = Uint8List.fromList(
-            bytes.sublist(offset, offset + pageSize),
-          );
-          offset += pageSize;
-          final afterData = Uint8List.fromList(
-            bytes.sublist(offset, offset + pageSize),
-          );
-          offset += pageSize;
-
-          final storedCrc = ByteData.sublistView(bytes, offset, offset + 4)
-              .getUint32(0, Endian.big);
-          offset += 4;
-          final checksum = Crc32.compute(afterData);
-          if (storedCrc != checksum) {
-            throw FormatException(
-              'WAL PAGE_RECORD checksum mismatch on $filePath page $pageId',
-            );
-          }
-          currentTxRecords.add(
-            WalRecord(
-              type: type,
-              filePath: filePath,
-              pageId: pageId,
-              beforeData: beforeData,
-              afterData: afterData,
-              checksum: checksum,
-            ),
-          );
-          totalRecords++;
-        } else if (type == 4) {
-          // REDO_PAGE_RECORD (written by PageCache.commitTransaction)
-          if (offset + 8 > bytes.length) break;
-          final pathLen = ByteData.sublistView(
-            bytes,
-            offset,
-            offset + 4,
-          ).getUint32(0, Endian.big);
-          final pageId = ByteData.sublistView(
-            bytes,
-            offset + 4,
-            offset + 8,
-          ).getUint32(0, Endian.big);
-          offset += 8;
-
-          if (offset + pathLen > bytes.length) break;
-          final filePath = utf8.decode(bytes.sublist(offset, offset + pathLen));
-          offset += pathLen;
-
-          final pageSize = pageCache.pageSize;
-          if (offset + pageSize + 4 > bytes.length) break;
-          final afterData = Uint8List.fromList(
-            bytes.sublist(offset, offset + pageSize),
-          );
-          offset += pageSize;
-          final storedCrc = ByteData.sublistView(bytes, offset, offset + 4)
-              .getUint32(0, Endian.big);
-          offset += 4;
-          final checksum = Crc32.compute(afterData);
-          if (storedCrc != checksum) {
-            throw FormatException(
-              'WAL REDO_PAGE_RECORD checksum mismatch on $filePath page $pageId',
-            );
-          }
-          currentTxRecords.add(
-            WalRecord(
-              type: type,
-              filePath: filePath,
-              pageId: pageId,
-              afterData: afterData,
-              checksum: checksum,
-            ),
-          );
-          totalRecords++;
-        } else if (type == 3) {
-          // COMMIT_TX
-          txCommitted = true;
-          totalRecords++;
-        } else if (type == 5) {
-          // CHECKPOINT
-          currentTxRecords.clear();
-          txCommitted = true;
-          totalRecords++;
-        } else if (type == 6 || type == 7) {
-          // Encrypted WAL frames (with per-write 16B IVs); replayed by PageCache.recoverSync
-          break;
-        } else {
+    for (final rec in decoded.records) {
+      if (rec.type == 1) {
+        lastCatalogBackup = rec.extraJson;
+        currentTxRecords.clear();
+        txCommitted = false;
+        totalRecords++;
+      } else if (rec.type == 2 || rec.type == 4) {
+        if (!rec.crcValid) {
+          print('⚠️ WAL CRC32 mismatch on ${rec.filePath} page ${rec.pageId}');
           break;
         }
+        currentTxRecords.add(rec);
+        totalRecords++;
+      } else if (rec.type == 3) {
+        txCommitted = true;
+        totalRecords++;
+      } else if (rec.type == 5) {
+        currentTxRecords.clear();
+        txCommitted = true;
+        totalRecords++;
+      } else if (rec.type == 6 || rec.type == 7) {
+        // Encrypted WAL frames (with per-write 16B IVs); replayed by PageCache.recoverSync
+        break;
       }
-    } catch (e) {
-      print('⚠️ WAL file parse hit EOF or torn record: $e');
     }
 
     if (txCommitted) {

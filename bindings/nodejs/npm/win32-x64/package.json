@@ -1,6 +1,6 @@
 {
   "name": "@ultsql/win32-x64",
-  "version": "1.0.33",
+  "version": "1.0.34",
   "description": "Windows x64 native binary for the UltSQL database engine.",
   "license": "FSL-1.1-MIT",
   "repository": {

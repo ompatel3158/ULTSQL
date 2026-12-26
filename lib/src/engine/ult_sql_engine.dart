@@ -44,10 +44,24 @@ class UltSqlEngine {
   }
 
   /// Start PostgreSQL Wire Protocol Server daemon on the specified TCP [port].
-  Future<int> startServer({int port = 5432, SecurityContext? securityContext}) async {
-    _server = PgWireServer(db, port: port, securityContext: securityContext);
-    await _server!.start();
-    return port;
+  Future<int> startServer({
+    int port = 5432,
+    String address = '127.0.0.1',
+    String username = 'postgres',
+    String? password,
+    bool allowInsecureNoAuth = false,
+    SecurityContext? securityContext,
+  }) async {
+    _server = PgWireServer(
+      db,
+      port: port,
+      address: address,
+      username: username,
+      password: password,
+      allowInsecureNoAuth: allowInsecureNoAuth,
+      securityContext: securityContext,
+    );
+    return await _server!.start();
   }
 
   /// Stop the active PostgreSQL Wire Protocol Server daemon.

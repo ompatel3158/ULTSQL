@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
@@ -48,7 +47,7 @@ void main() {
       await interpreter.executeScript("CREATE TABLE api_products (id INT PRIMARY KEY, name TEXT)");
       await interpreter.executeScript("INSERT INTO api_products VALUES (1, 'Gaming Laptop')");
 
-      final restServer = RestServer(db, port: 8989);
+      final restServer = RestServer(db, port: 8989, allowInsecureNoAuth: true);
       await restServer.start();
       expectVal(restServer.isRunning, true, "REST Server running status");
 

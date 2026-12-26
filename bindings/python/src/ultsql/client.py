@@ -85,12 +85,14 @@ class _ServerProcess:
         host: str,
         port: int,
         db_path: str,
+        auth_token: Optional[str] = None,
         log_file: Optional[tempfile._TemporaryFileWrapper] = None,
     ) -> None:
         self.process = process
         self.host = host
         self.port = port
         self.db_path = db_path
+        self.auth_token = auth_token
         self.log_file = log_file
         self.ref_count = 1
 
@@ -147,6 +149,7 @@ class UltSQLClient:
         host: str = "127.0.0.1",
         port: int = 0,
         passphrase: Optional[str] = None,
+        auth_token: Optional[str] = None,
         timeout: float = 10.0,
         binary_path: Optional[str] = None,
         quiet: bool = False,
@@ -154,6 +157,7 @@ class UltSQLClient:
         self.target: str = target
         self.auto_start: bool = auto_start
         self.passphrase: Optional[str] = passphrase
+        self.auth_token: Optional[str] = auth_token or os.environ.get("ULTSQL_AUTH_TOKEN")
         self.timeout: float = timeout
         self.binary_path: Optional[str] = binary_path
         self.quiet: bool = quiet
@@ -200,6 +204,7 @@ class UltSQLClient:
             existing.ref_count += 1
             self.port = existing.port
             self.host = existing.host
+            self.auth_token = existing.auth_token
             self._base_url = f"http://{self.host}:{self.port}"
             return
 
@@ -208,11 +213,16 @@ class UltSQLClient:
         if self.port <= 0:
             self.port = find_free_port(self.host)
         self._base_url = f"http://{self.host}:{self.port}"
+        if not self.auth_token:
+            import secrets
+            self.auth_token = secrets.token_hex(24)
 
         bin_path = self.binary_path or find_engine_binary()
         cmd = [bin_path, "serve", "--host", self.host, "--port", str(self.port), "--db", self._db_path or "app.ultsql"]
+        spawn_env = os.environ.copy()
+        spawn_env["ULTSQL_AUTH_TOKEN"] = self.auth_token
         if self.passphrase:
-            cmd.extend(["--password", self.passphrase])
+            spawn_env["ULTSQL_PASSPHRASE"] = self.passphrase
 
         log_file = tempfile.NamedTemporaryFile(
             mode="w+",
@@ -226,6 +236,7 @@ class UltSQLClient:
             cmd,
             stdout=log_file,
             stderr=subprocess.STDOUT,
+            env=spawn_env,
         )
 
         health_url = f"http://{self.host}:{self.port}/"
@@ -241,7 +252,7 @@ class UltSQLClient:
                     f"Process logs:\n{logs}"
                 )
             try:
-                req = urllib.request.Request(health_url)
+                req = urllib.request.Request(health_url, headers=self._auth_headers())
                 with urllib.request.urlopen(req, timeout=0.5) as resp:
                     if resp.status == 200:
                         body = json.loads(resp.read().decode("utf-8"))
@@ -273,6 +284,7 @@ class UltSQLClient:
             host=self.host,
             port=self.port,
             db_path=norm_db,
+            auth_token=self.auth_token,
             log_file=log_file,
         )
         self._server = server_proc
@@ -281,13 +293,21 @@ class UltSQLClient:
         if not self.quiet:
             print(f"UltSQL local server started on {self.host}:{self.port}")
 
+    def _auth_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        headers: Dict[str, str] = {}
+        if extra:
+            headers.update(extra)
+        if self.auth_token:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
+        return headers
+
     def status(self) -> Dict[str, Any]:
         """Returns the health status and metadata of the database connection."""
         is_online = False
         server_info = {}
         try:
             url = f"{self._base_url}/"
-            req = urllib.request.Request(url)
+            req = urllib.request.Request(url, headers=self._auth_headers())
             with urllib.request.urlopen(req, timeout=0.8) as resp:
                 if resp.status == 200:
                     server_info = json.loads(resp.read().decode("utf-8"))
@@ -317,7 +337,7 @@ class UltSQLClient:
         req = urllib.request.Request(
             url,
             data=payload,
-            headers={"Content-Type": "application/json"},
+            headers=self._auth_headers({"Content-Type": "application/json"}),
             method="POST",
         )
         with urllib.request.urlopen(req) as resp:
@@ -331,7 +351,7 @@ class UltSQLClient:
         """Fetch all records from a table."""
         self._ensure_server()
         url = f"{self._base_url}/{table_name}"
-        req = urllib.request.Request(url)
+        req = urllib.request.Request(url, headers=self._auth_headers())
         with urllib.request.urlopen(req) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
@@ -343,7 +363,7 @@ class UltSQLClient:
         req = urllib.request.Request(
             url,
             data=payload,
-            headers={"Content-Type": "application/json"},
+            headers=self._auth_headers({"Content-Type": "application/json"}),
             method="POST",
         )
         with urllib.request.urlopen(req) as resp:
@@ -357,7 +377,7 @@ class UltSQLClient:
         req = urllib.request.Request(
             url,
             data=payload,
-            headers={"Content-Type": "application/json"},
+            headers=self._auth_headers({"Content-Type": "application/json"}),
             method="POST",
         )
         with urllib.request.urlopen(req) as resp:
@@ -367,7 +387,7 @@ class UltSQLClient:
         """Truncate a table."""
         self._ensure_server()
         url = f"{self._base_url}/{table_name}"
-        req = urllib.request.Request(url, method="DELETE")
+        req = urllib.request.Request(url, headers=self._auth_headers(), method="DELETE")
         with urllib.request.urlopen(req) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
@@ -375,7 +395,7 @@ class UltSQLClient:
         """Get OpenAPI 3.0 documentation spec."""
         self._ensure_server()
         url = f"{self._base_url}/openapi.json"
-        req = urllib.request.Request(url)
+        req = urllib.request.Request(url, headers=self._auth_headers())
         with urllib.request.urlopen(req) as resp:
             return json.loads(resp.read().decode("utf-8"))
 

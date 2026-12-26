@@ -71,6 +71,80 @@ class TrigramIndex {
     return trigrams;
   }
 
+  static const List<int> _binMagic = [
+    0x55, 0x4c, 0x54, 0x54, 0x52, 0x49, 0x31, 0x00, // 'ULTTRI1\0'
+  ];
+
+  static bool _hasMagic(Uint8List bytes) {
+    if (bytes.length < 8) return false;
+    for (int i = 0; i < 8; i++) {
+      if (bytes[i] != _binMagic[i]) return false;
+    }
+    return true;
+  }
+
+  Uint8List _encodeBinary() {
+    final bb = BytesBuilder(copy: false)..add(_binMagic);
+    final hdr = ByteData(4)..setUint32(0, index.length, Endian.little);
+    bb.add(hdr.buffer.asUint8List());
+    index.forEach((tri, postings) {
+      final tBytes = utf8.encode(tri);
+      final meta = ByteData(6)
+        ..setUint16(0, tBytes.length, Endian.little)
+        ..setUint32(2, postings.length, Endian.little);
+      bb.add(meta.buffer.asUint8List());
+      bb.add(tBytes);
+      final pBuf = Uint8List(postings.length * 6);
+      final pBd = ByteData.sublistView(pBuf);
+      for (int i = 0; i < postings.length; i++) {
+        pBd.setUint32(i * 6, postings[i].pageId, Endian.little);
+        pBd.setUint16(i * 6 + 4, postings[i].slotId, Endian.little);
+      }
+      bb.add(pBuf);
+    });
+    return bb.takeBytes();
+  }
+
+  void _decodePayload(Uint8List plain) {
+    if (_hasMagic(plain)) {
+      if (plain.length < 12) {
+        throw const FormatException('Corrupted Trigram binary header.');
+      }
+      final bd = ByteData.sublistView(plain);
+      final triCount = bd.getUint32(8, Endian.little);
+      int pos = 12;
+      index.clear();
+      for (int i = 0; i < triCount; i++) {
+        if (pos + 6 > plain.length) break;
+        final tLen = bd.getUint16(pos, Endian.little);
+        final pCount = bd.getUint32(pos + 2, Endian.little);
+        pos += 6;
+        if (pos + tLen + pCount * 6 > plain.length) break;
+        final tri = utf8.decode(plain.sublist(pos, pos + tLen));
+        pos += tLen;
+        final list = <TrigramPosting>[];
+        for (int j = 0; j < pCount; j++) {
+          list.add(
+            TrigramPosting(
+              bd.getUint32(pos, Endian.little),
+              bd.getUint16(pos + 4, Endian.little),
+            ),
+          );
+          pos += 6;
+        }
+        index[tri] = list;
+      }
+      return;
+    }
+    final data = json.decode(utf8.decode(plain)) as Map<String, dynamic>;
+    index.clear();
+    data.forEach((tri, postingsList) {
+      index[tri] = (postingsList as List)
+          .map((p) => TrigramPosting.fromJson(p as Map<String, dynamic>))
+          .toList();
+    });
+  }
+
   void initSync() {
     if (indexPath.startsWith(':memory:')) {
       final cached = _memoryRegistry[indexPath];
@@ -86,7 +160,6 @@ class TrigramIndex {
     final file = File(indexPath);
     if (file.existsSync()) {
       final rawBytes = file.readAsBytesSync();
-      Map<String, dynamic> data;
       if (encryptionKey != null && authKey != null) {
         final plain = CryptoSecurity.decryptEnvelopeBytes(
           rawBytes,
@@ -95,22 +168,11 @@ class TrigramIndex {
           'aux:trigram',
           filePath: indexPath,
         );
-        data = json.decode(utf8.decode(plain)) as Map<String, dynamic>;
-      } else {
-        try {
-          data = json.decode(utf8.decode(rawBytes)) as Map<String, dynamic>;
-        } catch (_) {
-          return;
-        }
+        _decodePayload(plain);
+        return;
       }
       try {
-        index.clear();
-        data.forEach((tri, postingsList) {
-          final postings = (postingsList as List)
-              .map((p) => TrigramPosting.fromJson(p as Map<String, dynamic>))
-              .toList();
-          index[tri] = postings;
-        });
+        _decodePayload(rawBytes);
       } catch (_) {}
     }
   }
@@ -129,22 +191,29 @@ class TrigramIndex {
     if (!file.parent.existsSync()) {
       file.parent.createSync(recursive: true);
     }
-    final data = <String, dynamic>{};
-    index.forEach((tri, postings) {
-      data[tri] = postings.map((p) => p.toJson()).toList();
-    });
-    final jsonBytes = Uint8List.fromList(utf8.encode(json.encode(data)));
+    final payload = _encodeBinary();
+    final tmpFile = File('$indexPath.tmp');
     if (encryptionKey != null && authKey != null) {
-      file.writeAsBytesSync(
+      tmpFile.writeAsBytesSync(
         CryptoSecurity.encryptEnvelopeBytes(
-          jsonBytes,
+          payload,
           encryptionKey!,
           authKey!,
           'aux:trigram',
         ),
+        flush: true,
       );
     } else {
-      file.writeAsBytesSync(jsonBytes);
+      tmpFile.writeAsBytesSync(payload, flush: true);
+    }
+    try {
+      if (file.existsSync()) file.deleteSync();
+      tmpFile.renameSync(indexPath);
+    } catch (_) {
+      file.writeAsBytesSync(tmpFile.readAsBytesSync(), flush: true);
+      try {
+        if (tmpFile.existsSync()) tmpFile.deleteSync();
+      } catch (_) {}
     }
   }
 

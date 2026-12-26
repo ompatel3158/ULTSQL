@@ -41,19 +41,19 @@ void main() {
   test('PGWire server SSLRequest negotiation reflects TLS toggle', () async {
     final engine = await UltSqlEngine.openMemory();
     engine.db.config.enableTlsEncryption = true;
-    
-    final port = await engine.startServer(port: 5437);
+
+    final port = await engine.startServer(port: 5437, allowInsecureNoAuth: true);
     expect(port, equals(5437));
 
     final socket = await Socket.connect('127.0.0.1', 5437);
-    
+
     // Send SSLRequest
     final sslBuf = BytesBuilder();
     sslBuf.add([0, 0, 0, 8]); // Length
     sslBuf.add([0, 3, 0, 0]); // Protocol fallback code
     final sslBytes = sslBuf.takeBytes();
     ByteData.view(sslBytes.buffer).setInt32(4, 80877103, Endian.big);
-    
+
     socket.add(sslBytes);
 
     final completer = Completer<int>();
@@ -64,7 +64,8 @@ void main() {
     });
 
     final respCode = await completer.future.timeout(Duration(seconds: 5), onTimeout: () => 0);
-    expect(respCode, equals(83)); // 83 = 'S' (SSL Supported)
+    // Without a configured SecurityContext, PGWire MUST reply 'N' (78) rather than falsely advertising TLS.
+    expect(respCode, equals(78)); // 78 = 'N' (SSL Unavailable without SecurityContext)
 
     socket.destroy();
     await engine.close();

@@ -2,6 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:ultsql/ultsql.dart';
+import 'package:ultsql/src/engine/parser/ast.dart';
+import 'package:ultsql/src/engine/parser/lexer.dart';
+import 'package:ultsql/src/engine/parser/parser.dart';
+import 'package:ultsql/src/engine/parser/token.dart';
 
 /// Active databases cache by directory/path
 final Map<String, Database> _databases = {};
@@ -60,7 +64,20 @@ Future<void> main(List<String> args) async {
       i++;
     } else if (args[i].startsWith('--db-root=')) {
       _allowedDbRoot = args[i].substring('--db-root='.length);
+    } else if (args[i] == '--allow-any-path') {
+      _allowedDbRoot = '';
     }
+  }
+  if (_allowedDbRoot == null) {
+    _allowedDbRoot = Directory.current.path;
+    stderr.writeln(
+      '🔒 Defaulting MCP --db-root to "$_allowedDbRoot" (pass --db-root <dir> or --allow-any-path to override).',
+    );
+  } else if (_allowedDbRoot!.isEmpty) {
+    _allowedDbRoot = null;
+    stderr.writeln(
+      'WARNING: MCP --allow-any-path enabled; database paths are unrestricted.',
+    );
   }
 
   // Ensure stderr is used for any internal logs so stdout remains clean JSON-RPC
@@ -613,6 +630,139 @@ Future<Map<String, dynamic>> _kvGet(Database db, String key) async {
   };
 }
 
+const Set<String> _allowedWhereFunctions = {
+  'lower',
+  'upper',
+  'abs',
+  'length',
+  'coalesce',
+  'vector_distance',
+};
+
+const Set<String> _allowedWhereOperators = {
+  '=',
+  '==',
+  '!=',
+  '<>',
+  '<',
+  '<=',
+  '>',
+  '>=',
+  'and',
+  'or',
+  'not',
+  'like',
+  'ilike',
+  'is',
+  'is not',
+  'in',
+  'between',
+  '+',
+  '-',
+  '*',
+  '/',
+  '%',
+};
+
+void _validateWhereExprAst(Expression expr) {
+  if (expr is LiteralExpr ||
+      expr is VariableExpr ||
+      expr is VectorLiteralExpr) {
+    return;
+  }
+  if (expr is BinaryExpr) {
+    if (!_allowedWhereOperators.contains(expr.operator.toLowerCase())) {
+      throw ArgumentError('Disallowed operator in whereClause: "${expr.operator}".');
+    }
+    _validateWhereExprAst(expr.left);
+    _validateWhereExprAst(expr.right);
+    return;
+  }
+  if (expr is FunctionCallExpr) {
+    final fnName = expr.name.toLowerCase();
+    if (fnName == 'not' && expr.arguments.length == 1) {
+      _validateWhereExprAst(expr.arguments.first);
+      return;
+    }
+    if (!_allowedWhereFunctions.contains(fnName)) {
+      throw ArgumentError('Disallowed function in whereClause: "${expr.name}".');
+    }
+    for (final arg in expr.arguments) {
+      _validateWhereExprAst(arg);
+    }
+    return;
+  }
+  if (expr is JsonExtractExpr) {
+    _validateWhereExprAst(expr.expr);
+    return;
+  }
+  if (expr is CastExpr) {
+    _validateWhereExprAst(expr.expr);
+    return;
+  }
+  throw ArgumentError(
+    'Disallowed expression node (${expr.runtimeType}) in whereClause.',
+  );
+}
+
+void _validateWhereClauseAst(String table, String whereClause) {
+  // Check balanced parentheses outside single-quoted string literals first
+  int depth = 0;
+  bool inSingle = false;
+  for (int i = 0; i < whereClause.length; i++) {
+    final ch = whereClause[i];
+    if (ch == "'") {
+      if (inSingle && i + 1 < whereClause.length && whereClause[i + 1] == "'") {
+        i++;
+      } else {
+        inSingle = !inSingle;
+      }
+    } else if (!inSingle) {
+      if (ch == '(') {
+        depth++;
+      } else if (ch == ')') {
+        depth--;
+        if (depth < 0) {
+          throw ArgumentError('Unbalanced closing parenthesis in whereClause.');
+        }
+      }
+    }
+  }
+  if (inSingle) {
+    throw ArgumentError('Unterminated string literal in whereClause.');
+  }
+  if (depth != 0) {
+    throw ArgumentError('Unbalanced parentheses in whereClause.');
+  }
+
+  final probeSql = 'SELECT 1 FROM $table WHERE ($whereClause)';
+  final lexer = Lexer(probeSql);
+  final tokens = lexer.tokenize();
+  final errors = tokens.where((t) => t.type == TokenType.invalid).toList();
+  if (errors.isNotEmpty) {
+    throw ArgumentError('Invalid token in whereClause: "${errors.first.lexeme}".');
+  }
+  final parser = Parser(tokens);
+  final stmts = parser.parseScript();
+  if (stmts.length != 1 || stmts.first is! SelectStmt) {
+    throw ArgumentError('whereClause must parse as a single WHERE predicate.');
+  }
+  final sel = stmts.first as SelectStmt;
+  if (sel.whereCondition == null ||
+      sel.joins.isNotEmpty ||
+      sel.fromSubquery != null ||
+      sel.orderBy != null ||
+      sel.limit != null ||
+      sel.offset != null ||
+      sel.groupBy != null ||
+      sel.havingCondition != null) {
+    throw ArgumentError(
+      'whereClause cannot contain joins, subqueries, GROUP BY, HAVING, ORDER BY, LIMIT, or OFFSET.',
+    );
+  }
+  _validateWhereExprAst(sel.whereCondition!);
+}
+
 Future<Map<String, dynamic>> _vectorSearch(Database db, String target, String table, String vecCol,
     List<double> queryVec, String metric, int limit, String? whereClause) async {
   if (!_safeIdentRegex.hasMatch(table)) {
@@ -635,19 +785,8 @@ Future<Map<String, dynamic>> _vectorSearch(Database db, String target, String ta
   String where = '';
   if (whereClause != null && whereClause.trim().isNotEmpty) {
     final trimmed = whereClause.trim();
-    // Strip single-quoted string literals before checking for disallowed SQL tokens
-    final stripped = trimmed.replaceAll(RegExp(r"'(?:''|[^'])*'"), "''");
-    if (stripped.contains(';') ||
-        stripped.contains('--') ||
-        stripped.contains('/*') ||
-        stripped.contains('*/') ||
-        RegExp(
-          r'\b(drop|delete|insert|update|alter|create|truncate|grant|revoke|set|pragma|call|attach|detach|exec|execute|copy)\b',
-          caseSensitive: false,
-        ).hasMatch(stripped)) {
-      throw ArgumentError('Unsafe SQL token rejected in whereClause.');
-    }
-    where = 'WHERE $trimmed';
+    _validateWhereClauseAst(table, trimmed);
+    where = 'WHERE ($trimmed)';
   }
   final sql = '''
 SELECT $selectCols vector_distance($vecCol, '$vecLiteral', '$normalizedMetric') AS distance

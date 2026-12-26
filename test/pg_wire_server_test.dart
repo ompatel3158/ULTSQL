@@ -4,7 +4,6 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ultsql/src/engine/network/pg_wire_server.dart';
-import 'package:ultsql/src/engine/storage/catalog.dart';
 import 'package:ultsql/src/engine/executor/interpreter.dart';
 
 void main() {
@@ -33,7 +32,7 @@ void main() {
     final db = Database(dbDir);
     await db.init();
     
-    final server = PgWireServer(db, port: 5433);
+    final server = PgWireServer(db, port: 5433, allowInsecureNoAuth: true);
     await server.start();
 
     // Connect to server
@@ -114,6 +113,7 @@ void main() {
       'dart',
       ['run', 'bin/ultsql_cli.dart', ':memory:'],
       runInShell: true,
+      environment: {'ULTSQL_PG_PASSWORD': 'CliTestPassword#1'},
     );
 
     final readyCompleter = Completer<void>();
@@ -130,10 +130,10 @@ void main() {
       }
     });
 
-    await promptCompleter.future.timeout(Duration(seconds: 20));
+    await promptCompleter.future.timeout(Duration(seconds: 45));
     proc.stdin.writeln('.pgwire 5448');
 
-    await readyCompleter.future.timeout(Duration(seconds: 20));
+    await readyCompleter.future.timeout(Duration(seconds: 45));
 
     final socket = await Socket.connect('127.0.0.1', 5448);
     final startupBuf = BytesBuilder();

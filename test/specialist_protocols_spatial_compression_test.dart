@@ -14,7 +14,6 @@ import 'package:ultsql/src/engine/storage/parquet_engine.dart';
 import 'package:ultsql/src/engine/storage/ivf_flat_index.dart';
 import 'package:ultsql/src/engine/executor/value.dart';
 import 'package:ultsql/src/engine/executor/interpreter.dart';
-import 'package:ultsql/src/engine/cache/crypto_security.dart';
 import 'package:ultsql/src/engine/cache/page_cache.dart';
 import 'package:ultsql/src/engine/storage/catalog.dart';
 import 'package:ultsql/src/engine/parser/ast.dart';
@@ -27,7 +26,7 @@ void main() {
       final dbDir = Directory.systemTemp.createTempSync('pg_defect_1_');
       final db = Database(dbDir.path);
       await db.init();
-      final server = PgWireServer(db, port: 5491);
+      final server = PgWireServer(db, port: 5491, allowInsecureNoAuth: true);
       final port = await server.start(autoPort: true);
 
       final socket = await Socket.connect('127.0.0.1', port);
@@ -62,7 +61,7 @@ void main() {
       final dbDir = Directory.systemTemp.createTempSync('pg_defect_2_');
       final db = Database(dbDir.path);
       await db.init();
-      final server = PgWireServer(db, port: 5493);
+      final server = PgWireServer(db, port: 5493, allowInsecureNoAuth: true);
       final port = await server.start(autoPort: true);
 
       final socket = await Socket.connect('127.0.0.1', port);

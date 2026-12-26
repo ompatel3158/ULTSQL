@@ -8,7 +8,12 @@ enum OutputMode { box, table, json, csv, markdown, line }
 
 void main(List<String> args) async {
   String dbTarget = ':memory:';
-  String? passphrase;
+  String? passphrase = Platform.environment['ULTSQL_PASSPHRASE'];
+  String? authToken = Platform.environment['ULTSQL_AUTH_TOKEN'];
+  String? pgPassword = Platform.environment['ULTSQL_PG_PASSWORD'];
+  String pgUser = Platform.environment['ULTSQL_PG_USER'] ?? 'postgres';
+  bool allowInsecureNoAuth = false;
+  bool readPasswordStdin = false;
   AuthEnvelopeMode authEnvelopeMode = AuthEnvelopeMode.inPage;
   OutputMode outputMode = OutputMode.box;
   bool showTimer = false;
@@ -149,17 +154,41 @@ void main(List<String> args) async {
           dbPath = args[++i];
         } else if (a.startsWith('--db=')) {
           dbPath = a.substring(5);
+        } else if (a == '--password-stdin') {
+          readPasswordStdin = true;
+        } else if (a == '--allow-insecure-no-auth') {
+          allowInsecureNoAuth = true;
+        } else if (a == '--auth-token' && i + 1 < args.length) {
+          stderr.writeln('WARNING: Passing --auth-token on argv exposes secrets; use ULTSQL_AUTH_TOKEN env var.');
+          authToken = args[++i];
+        } else if (a.startsWith('--auth-token=')) {
+          stderr.writeln('WARNING: Passing --auth-token on argv exposes secrets; use ULTSQL_AUTH_TOKEN env var.');
+          authToken = a.substring(13);
+        } else if (a == '--pg-password' && i + 1 < args.length) {
+          stderr.writeln('WARNING: Passing --pg-password on argv exposes secrets; use ULTSQL_PG_PASSWORD env var.');
+          pgPassword = args[++i];
+        } else if (a.startsWith('--pg-password=')) {
+          stderr.writeln('WARNING: Passing --pg-password on argv exposes secrets; use ULTSQL_PG_PASSWORD env var.');
+          pgPassword = a.substring(14);
+        } else if (a == '--pg-user' && i + 1 < args.length) {
+          pgUser = args[++i];
+        } else if (a.startsWith('--pg-user=')) {
+          pgUser = a.substring(10);
         } else if ((a == '--password' || a == '--passphrase' || a == '--key') && i + 1 < args.length) {
+          stderr.writeln('WARNING: Passing $a on argv exposes secrets; use ULTSQL_PASSPHRASE env var or --password-stdin.');
           passphrase = args[++i];
         } else if (a.startsWith('--password=')) {
+          stderr.writeln('WARNING: Passing --password on argv exposes secrets; use ULTSQL_PASSPHRASE env var or --password-stdin.');
           passphrase = a.substring(11);
         } else if (a.startsWith('--passphrase=')) {
+          stderr.writeln('WARNING: Passing --passphrase on argv exposes secrets; use ULTSQL_PASSPHRASE env var or --password-stdin.');
           passphrase = a.substring(13);
         } else if (a.startsWith('--key=')) {
+          stderr.writeln('WARNING: Passing --key on argv exposes secrets; use ULTSQL_PASSPHRASE env var or --password-stdin.');
           passphrase = a.substring(6);
         }
       }
-      passphrase = _resolvePassphrase(dbPath, passphrase);
+      passphrase = _resolvePassphrase(dbPath, passphrase, readFromStdin: readPasswordStdin);
       final db = Database(dbPath, passphrase: passphrase);
       try {
         await db.init();
@@ -167,13 +196,41 @@ void main(List<String> args) async {
         stderr.writeln('❌ Error: ${e.message}');
         exit(1);
       }
-      final restServer = RestServer(db, host: host, port: port);
-      final boundPort = await restServer.start(autoPort: true);
+      final restServer = RestServer(
+        db,
+        host: host,
+        port: port,
+        authToken: authToken,
+        allowInsecureNoAuth: allowInsecureNoAuth,
+      );
+      final int boundPort;
+      try {
+        boundPort = await restServer.start(autoPort: true);
+      } on ArgumentError catch (e) {
+        stderr.writeln('❌ Auth configuration error: ${e.message}');
+        stderr.writeln('   Set ULTSQL_AUTH_TOKEN or pass --allow-insecure-no-auth for local dev.');
+        await db.close();
+        exit(1);
+      }
 
       PgWireServer? pgServer;
       if (pgwirePort != null) {
-        pgServer = PgWireServer(db, port: pgwirePort);
-        await pgServer.start();
+        pgServer = PgWireServer(
+          db,
+          port: pgwirePort,
+          address: host,
+          username: pgUser,
+          password: pgPassword,
+          allowInsecureNoAuth: allowInsecureNoAuth,
+        );
+        try {
+          await pgServer.start();
+        } on ArgumentError catch (e) {
+          stderr.writeln('❌ PGWire auth configuration error: ${e.message}');
+          await restServer.stop();
+          await db.close();
+          exit(1);
+        }
       }
 
       print('===============================================================');
@@ -219,11 +276,26 @@ void main(List<String> args) async {
           dbPath = args[++i];
         } else if (a.startsWith('--db=')) {
           dbPath = a.substring(5);
+        } else if (a == '--password-stdin') {
+          readPasswordStdin = true;
+        } else if (a == '--allow-insecure-no-auth') {
+          allowInsecureNoAuth = true;
+        } else if (a == '--pg-password' && i + 1 < args.length) {
+          stderr.writeln('WARNING: Passing --pg-password on argv exposes secrets; use ULTSQL_PG_PASSWORD env var.');
+          pgPassword = args[++i];
+        } else if (a.startsWith('--pg-password=')) {
+          stderr.writeln('WARNING: Passing --pg-password on argv exposes secrets; use ULTSQL_PG_PASSWORD env var.');
+          pgPassword = a.substring(14);
+        } else if (a == '--pg-user' && i + 1 < args.length) {
+          pgUser = args[++i];
+        } else if (a.startsWith('--pg-user=')) {
+          pgUser = a.substring(10);
         } else if ((a == '--password' || a == '--passphrase' || a == '--key') && i + 1 < args.length) {
+          stderr.writeln('WARNING: Passing $a on argv exposes secrets; use ULTSQL_PASSPHRASE env var or --password-stdin.');
           passphrase = args[++i];
         }
       }
-      passphrase = _resolvePassphrase(dbPath, passphrase);
+      passphrase = _resolvePassphrase(dbPath, passphrase, readFromStdin: readPasswordStdin);
       final db = Database(dbPath, passphrase: passphrase);
       try {
         await db.init();
@@ -231,8 +303,20 @@ void main(List<String> args) async {
         stderr.writeln('❌ Error: ${e.message}');
         exit(1);
       }
-      final pgServer = PgWireServer(db, port: port);
-      await pgServer.start();
+      final pgServer = PgWireServer(
+        db,
+        port: port,
+        username: pgUser,
+        password: pgPassword,
+        allowInsecureNoAuth: allowInsecureNoAuth,
+      );
+      try {
+        await pgServer.start();
+      } on ArgumentError catch (e) {
+        stderr.writeln('❌ PGWire auth configuration error: ${e.message}');
+        await db.close();
+        exit(1);
+      }
       print('===============================================================');
       print('🚀 PostgreSQL Wire Protocol daemon active on port $port');
       print('📁 Database Path : $dbPath');
@@ -281,20 +365,26 @@ void main(List<String> args) async {
     } else if ((arg == '--envelope') && i + 1 < args.length) {
       final env = args[++i].toLowerCase();
       if (env == 'companion') authEnvelopeMode = AuthEnvelopeMode.companion;
+    } else if (arg == '--password-stdin') {
+      readPasswordStdin = true;
     } else if ((arg == '--password' || arg == '--passphrase' || arg == '--key') && i + 1 < args.length) {
+      stderr.writeln('WARNING: Passing $arg on argv exposes secrets; use ULTSQL_PASSPHRASE env var or --password-stdin.');
       passphrase = args[++i];
     } else if (arg.startsWith('--password=')) {
+      stderr.writeln('WARNING: Passing --password on argv exposes secrets; use ULTSQL_PASSPHRASE env var or --password-stdin.');
       passphrase = arg.substring(11);
     } else if (arg.startsWith('--passphrase=')) {
+      stderr.writeln('WARNING: Passing --passphrase on argv exposes secrets; use ULTSQL_PASSPHRASE env var or --password-stdin.');
       passphrase = arg.substring(13);
     } else if (arg.startsWith('--key=')) {
+      stderr.writeln('WARNING: Passing --key on argv exposes secrets; use ULTSQL_PASSPHRASE env var or --password-stdin.');
       passphrase = arg.substring(6);
     } else if (!arg.startsWith('-')) {
       dbTarget = arg;
     }
   }
 
-  passphrase = _resolvePassphrase(dbTarget, passphrase);
+  passphrase = _resolvePassphrase(dbTarget, passphrase, readFromStdin: readPasswordStdin);
 
   final db = Database(
     dbTarget,
@@ -470,8 +560,18 @@ void main(List<String> args) async {
   await db.close();
 }
 
-String? _resolvePassphrase(String dbPath, String? currentPassphrase) {
+String? _resolvePassphrase(
+  String dbPath,
+  String? currentPassphrase, {
+  bool readFromStdin = false,
+}) {
+  if (readFromStdin) {
+    final line = stdin.readLineSync()?.trim();
+    if (line != null && line.isNotEmpty) return line;
+  }
   if (currentPassphrase != null) return currentPassphrase;
+  final envPass = Platform.environment['ULTSQL_PASSPHRASE'];
+  if (envPass != null && envPass.isNotEmpty) return envPass;
   if (dbPath != ':memory:') {
     final metaFile = File('$dbPath/security.meta');
     if (metaFile.existsSync()) {
@@ -832,7 +932,21 @@ Future<String?> _handleMetaCommand(
 
     case '.pgwire':
       final port = parts.length > 1 ? (int.tryParse(parts[1]) ?? 5432) : 5432;
-      final server = PgWireServer(db, port: port);
+      final allowInsecure = parts.contains('--allow-insecure-no-auth');
+      final envPw = Platform.environment['ULTSQL_PG_PASSWORD'];
+      if ((envPw == null || envPw.isEmpty) && !allowInsecure) {
+        stderr.writeln(
+          '❌ PGWire requires ULTSQL_PG_PASSWORD (or pass ".pgwire $port --allow-insecure-no-auth" for local dev).',
+        );
+        return null;
+      }
+      final server = PgWireServer(
+        db,
+        port: port,
+        username: Platform.environment['ULTSQL_PG_USER'] ?? 'postgres',
+        password: envPw,
+        allowInsecureNoAuth: allowInsecure,
+      );
       await server.start();
       print('🚀 PostgreSQL Wire Protocol daemon listening on port $port');
       print('Connect with any Postgres client (psql, psycopg2, JDBC, DBeaver)!\n');

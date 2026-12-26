@@ -37,7 +37,7 @@ void main() {
   test('REST server front-door batch endpoint: POST /:table/batch', () async {
     final db = Database(':memory:');
     await db.init();
-    final server = RestServer(db, port: 9123);
+    final server = RestServer(db, port: 9123, allowInsecureNoAuth: true);
     final boundPort = await server.start(autoPort: true);
 
     final client = HttpClient();

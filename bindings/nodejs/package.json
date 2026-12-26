@@ -1,6 +1,6 @@
 {
   "name": "ultsql",
-  "version": "1.0.33",
+  "version": "1.0.34",
   "description": "Universal Node.js client and embedded engine for the UltSQL multimodal database.",
   "main": "index.js",
   "types": "index.d.ts",
@@ -28,10 +28,10 @@
   },
   "homepage": "https://github.com/ompatel3158/ULTSQL#readme",
   "optionalDependencies": {
-    "@ultsql/darwin-arm64": "1.0.33",
-    "@ultsql/darwin-x64": "1.0.33",
-    "@ultsql/linux-arm64": "1.0.33",
-    "@ultsql/linux-x64": "1.0.33",
-    "@ultsql/win32-x64": "1.0.33"
+    "@ultsql/darwin-arm64": "1.0.34",
+    "@ultsql/darwin-x64": "1.0.34",
+    "@ultsql/linux-arm64": "1.0.34",
+    "@ultsql/linux-x64": "1.0.34",
+    "@ultsql/win32-x64": "1.0.34"
   }
 }

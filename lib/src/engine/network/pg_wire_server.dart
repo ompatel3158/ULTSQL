@@ -2,30 +2,115 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:crypto/crypto.dart';
 import '../cache/page_cache.dart';
 import '../executor/interpreter.dart';
 import '../executor/value.dart';
 
 /// Embedded PostgreSQL Wire Protocol (Port 5432) TCP server daemon for UltSQL.
+///
+/// Security defaults:
+/// - Binds to `127.0.0.1` by default.
+/// - Fail-closed: refuses to start without [password] unless
+///   [allowInsecureNoAuth] is explicitly set to `true`.
+/// - Uses SCRAM-SHA-256 (RFC 5802 / RFC 7677) challenge-response authentication
+///   instead of cleartext password transport.
+class _ScramCredentials {
+  final Uint8List salt;
+  final String saltB64;
+  final int iterations;
+  final Uint8List storedKey;
+  final Uint8List serverKey;
+
+  _ScramCredentials({
+    required this.salt,
+    required this.saltB64,
+    required this.iterations,
+    required this.storedKey,
+    required this.serverKey,
+  });
+
+  factory _ScramCredentials.derive(String password, {int iterations = 4096}) {
+    final salt = CryptoSecurity.generateSalt(16);
+    final salted = _PgConnectionHandler._pbkdf2Sha256(password, salt, iterations, 32);
+    final clientKey = Uint8List.fromList(
+      Hmac(sha256, salted).convert(utf8.encode('Client Key')).bytes,
+    );
+    final storedKey = Uint8List.fromList(sha256.convert(clientKey).bytes);
+    final serverKey = Uint8List.fromList(
+      Hmac(sha256, salted).convert(utf8.encode('Server Key')).bytes,
+    );
+    CryptoSecurity.wipe(clientKey);
+    CryptoSecurity.wipe(salted);
+    return _ScramCredentials(
+      salt: salt,
+      saltB64: base64Encode(salt),
+      iterations: iterations,
+      storedKey: storedKey,
+      serverKey: serverKey,
+    );
+  }
+
+  void wipe() {
+    CryptoSecurity.wipe(storedKey);
+    CryptoSecurity.wipe(serverKey);
+  }
+}
+
 class PgWireServer {
   final Database db;
   final int port;
   final String address;
   final SecurityContext? securityContext;
+  final String username;
   final String? password;
   final int maxMessageBytes;
+  final bool allowInsecureNoAuth;
+  final int maxConnections;
+  final Duration idleTimeout;
+  final int maxConnectionsPerWindow;
+  final Duration rateLimitWindow;
   ServerSocket? _server;
+  _ScramCredentials? _scramCreds;
+  int _activeConnections = 0;
+  final Map<String, ({int count, DateTime windowStart})> _connRate = {};
 
   PgWireServer(
     this.db, {
     this.port = 5432,
     this.address = '127.0.0.1',
     this.securityContext,
+    this.username = 'postgres',
     this.password,
     this.maxMessageBytes = 16 * 1024 * 1024,
+    this.allowInsecureNoAuth = false,
+    this.maxConnections = 128,
+    this.idleTimeout = const Duration(minutes: 5),
+    this.maxConnectionsPerWindow = 200,
+    this.rateLimitWindow = const Duration(seconds: 10),
   });
 
   Future<int> start({bool autoPort = true}) async {
+    final hasPassword = password != null && password!.isNotEmpty;
+    if (!hasPassword && !allowInsecureNoAuth) {
+      throw ArgumentError(
+        'PgWireServer requires password unless allowInsecureNoAuth: true is explicitly set.',
+      );
+    }
+    if (hasPassword && _scramCreds == null) {
+      // RFC 5802: precompute StoredKey & ServerKey once instead of running PBKDF2 per connection.
+      _scramCreds = _ScramCredentials.derive(password!);
+    }
+    if (!hasPassword && allowInsecureNoAuth) {
+      stderr.writeln(
+        'WARNING: PgWireServer running without authentication (allowInsecureNoAuth=true). Do not expose outside localhost.',
+      );
+      db.auditLogger.logSecurityEvent(
+        'system',
+        'PGWIRE_START_INSECURE_NO_AUTH host=$address port=$port',
+      );
+    }
+
     int boundPort = port;
     int attempts = 0;
     while (attempts < 50) {
@@ -65,20 +150,55 @@ class PgWireServer {
 
   Future<void> stop() async {
     await _server?.close();
+    _server = null;
+    _scramCreds?.wipe();
+    _scramCreds = null;
+  }
+
+  bool _allowConnection(Socket socket) {
+    if (_activeConnections >= maxConnections) return false;
+    if (maxConnectionsPerWindow <= 0) return true;
+    final ip = socket.remoteAddress.address;
+    final now = DateTime.now();
+    final cur = _connRate[ip];
+    if (cur == null || now.difference(cur.windowStart) >= rateLimitWindow) {
+      _connRate[ip] = (count: 1, windowStart: now);
+      if (_connRate.length > 4096) {
+        _connRate.removeWhere((_, v) => now.difference(v.windowStart) >= rateLimitWindow);
+      }
+      return true;
+    }
+    if (cur.count >= maxConnectionsPerWindow) return false;
+    _connRate[ip] = (count: cur.count + 1, windowStart: cur.windowStart);
+    return true;
   }
 
   void _handleConnection(Socket socket) {
+    if (!_allowConnection(socket)) {
+      try {
+        socket.destroy();
+      } catch (_) {}
+      return;
+    }
+    _activeConnections++;
     final sessionCtx = db.cache.createSessionContext();
     runZonedGuarded(() {
       _PgConnectionHandler(
         socket,
         db,
         securityContext: securityContext,
+        expectedUsername: username,
         password: password,
+        scramCreds: _scramCreds,
         maxMessageBytes: maxMessageBytes,
+        idleTimeout: idleTimeout,
         sessionCtx: sessionCtx,
+        onClosed: () {
+          if (_activeConnections > 0) _activeConnections--;
+        },
       ).handle();
     }, (error, stack) {
+      if (_activeConnections > 0) _activeConnections--;
       db.cache.removeSessionContext(sessionCtx);
       print('PgWire connection unhandled error: $error\n$stack');
       try {
@@ -88,17 +208,67 @@ class PgWireServer {
   }
 }
 
+enum _PgAuthState { startup, scramFirst, scramFinal, complete }
+
+class _PgPreparedStatement {
+  final String name;
+  final String rawQuery;
+  final String rewrittenSql;
+  final List<int> paramOrder; // 0-based original $N index for each '?'
+  final List<int> paramOids;
+  final int paramCount;
+
+  _PgPreparedStatement({
+    required this.name,
+    required this.rawQuery,
+    required this.rewrittenSql,
+    required this.paramOrder,
+    required this.paramOids,
+    required this.paramCount,
+  });
+}
+
+class _PgPortal {
+  final String name;
+  final _PgPreparedStatement stmt;
+  final List<DbValue> params;
+  final List<int> resultFormatCodes;
+  QueryResult? cachedResult;
+  int rowOffset = 0;
+
+  _PgPortal({
+    required this.name,
+    required this.stmt,
+    required this.params,
+    required this.resultFormatCodes,
+  });
+}
+
 class _PgConnectionHandler {
+  static const int _scramIterations = 4096;
+
   Socket socket;
   final Database db;
   final SecurityContext? securityContext;
+  final String expectedUsername;
   final String? password;
+  final _ScramCredentials? scramCreds;
   final int maxMessageBytes;
+  final Duration idleTimeout;
   final SessionTxContext sessionCtx;
+  final void Function()? onClosed;
   late Interpreter interpreter;
-  bool _startupComplete = false;
-  bool _awaitingPassword = false;
-  String _lastQuery = '';
+
+  _PgAuthState _authState = _PgAuthState.startup;
+  String _clientUser = 'postgres';
+  String _scramClientFirstBare = '';
+  String _scramServerFirst = '';
+  String _scramCombinedNonce = '';
+  Uint8List? _scramSaltedPassword;
+  Timer? _idleTimer;
+
+  final Map<String, _PgPreparedStatement> _preparedStatements = {};
+  final Map<String, _PgPortal> _portals = {};
   final List<int> _buffer = [];
   StreamSubscription<Uint8List>? _subscription;
   bool _closed = false;
@@ -108,22 +278,55 @@ class _PgConnectionHandler {
     this.socket,
     this.db, {
     this.securityContext,
+    required this.expectedUsername,
     this.password,
+    this.scramCreds,
     this.maxMessageBytes = 16 * 1024 * 1024,
+    this.idleTimeout = const Duration(minutes: 5),
     required this.sessionCtx,
+    this.onClosed,
   }) {
-    interpreter = Interpreter(db);
+    final hasPassword = password != null && password!.isNotEmpty;
+    final initialUser = hasPassword
+        ? 'admin'
+        : ((db.requireAuth || db.catalog.hasAnyUsers()) ? 'public' : 'admin');
+    interpreter = Interpreter(db, initialUser: initialUser);
   }
 
   void handle() {
     _attachListener();
   }
 
+  void _wipeScramState() {
+    if (_scramSaltedPassword != null) {
+      CryptoSecurity.wipe(_scramSaltedPassword!);
+      _scramSaltedPassword = null;
+    }
+    _scramClientFirstBare = '';
+    _scramServerFirst = '';
+    _scramCombinedNonce = '';
+  }
+
+  void _resetIdleTimer() {
+    _idleTimer?.cancel();
+    if (idleTimeout <= Duration.zero || _closed) return;
+    _idleTimer = Timer(idleTimeout, () {
+      if (!_closed) {
+        _sendErrorAndClose('Idle connection timeout.');
+      }
+    });
+  }
+
   void _cleanup() {
+    if (_closed) return;
     _closed = true;
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    _wipeScramState();
     _subscription?.cancel();
     _subscription = null;
     db.cache.removeSessionContext(sessionCtx);
+    onClosed?.call();
   }
 
   Future<void> _safeClose() async {
@@ -155,10 +358,12 @@ class _PgConnectionHandler {
   }
 
   void _attachListener() {
+    _resetIdleTimer();
     socket.done.catchError((_) {});
     _subscription = socket.listen(
       (data) {
         if (_closed) return;
+        _resetIdleTimer();
         _buffer.addAll(data);
         if (_buffer.length > maxMessageBytes) {
           _processingChain = _processingChain.then(
@@ -168,14 +373,14 @@ class _PgConnectionHandler {
         }
         _processingChain = _processingChain
             .then((_) => _closed ? Future<void>.value() : _processBuffer())
-            .catchError((e) {
+            .catchError((_) {
           _cleanup();
           try {
             socket.destroy();
           } catch (_) {}
         });
       },
-      onError: (e) {
+      onError: (_) {
         _cleanup();
         try {
           socket.destroy();
@@ -191,8 +396,8 @@ class _PgConnectionHandler {
   }
 
   void _finishStartup() {
-    _startupComplete = true;
-    _awaitingPassword = false;
+    _authState = _PgAuthState.complete;
+    _wipeScramState();
     _sendAuthenticationOk();
     _sendParameterStatus('server_version', '15.0');
     _sendParameterStatus('client_encoding', 'UTF8');
@@ -204,37 +409,258 @@ class _PgConnectionHandler {
     _sendReadyForQuery();
   }
 
+  static Uint8List _pbkdf2Sha256(
+    String password,
+    Uint8List salt,
+    int iterations,
+    int dkLen,
+  ) {
+    final hmac = Hmac(sha256, utf8.encode(password));
+    final blockCount = (dkLen + 31) ~/ 32;
+    final out = Uint8List(blockCount * 32);
+    for (int block = 1; block <= blockCount; block++) {
+      final saltBlock = Uint8List(salt.length + 4);
+      saltBlock.setRange(0, salt.length, salt);
+      final bd = ByteData.sublistView(saltBlock, salt.length);
+      bd.setUint32(0, block, Endian.big);
+
+      var u = Uint8List.fromList(hmac.convert(saltBlock).bytes);
+      final t = Uint8List.fromList(u);
+      for (int i = 1; i < iterations; i++) {
+        u = Uint8List.fromList(hmac.convert(u).bytes);
+        for (int j = 0; j < 32; j++) {
+          t[j] ^= u[j];
+        }
+      }
+      out.setRange((block - 1) * 32, block * 32, t);
+    }
+    return Uint8List.sublistView(out, 0, dkLen);
+  }
+
+  static Map<String, String> _parseScramAttrs(String msg) {
+    final attrs = <String, String>{};
+    for (final part in msg.split(',')) {
+      final eq = part.indexOf('=');
+      if (eq > 0) {
+        attrs[part.substring(0, eq)] = part.substring(eq + 1);
+      }
+    }
+    return attrs;
+  }
+
+  static String _unescapeScramName(String name) =>
+      name.replaceAll('=2C', ',').replaceAll('=3D', '=');
+
+  static Map<String, String> _parseStartupParams(List<int> body) {
+    final params = <String, String>{};
+    int i = 0;
+    while (i < body.length) {
+      final kEnd = body.indexOf(0, i);
+      if (kEnd == -1 || kEnd == i) break;
+      final key = utf8.decode(body.sublist(i, kEnd), allowMalformed: true);
+      i = kEnd + 1;
+      final vEnd = body.indexOf(0, i);
+      if (vEnd == -1) break;
+      final val = utf8.decode(body.sublist(i, vEnd), allowMalformed: true);
+      params[key] = val;
+      i = vEnd + 1;
+    }
+    return params;
+  }
+
+  Future<void> _handleScramFirst(List<int> payload) async {
+    final mechEnd = payload.indexOf(0);
+    if (mechEnd == -1) {
+      await _sendErrorAndClose('Malformed SASLInitialResponse.');
+      return;
+    }
+    final mechanism = utf8.decode(payload.sublist(0, mechEnd), allowMalformed: true);
+    if (mechanism != 'SCRAM-SHA-256') {
+      db.auditLogger.logSecurityEvent(
+        _clientUser,
+        'PGWIRE_AUTH_FAILED unsupported_mechanism=$mechanism',
+      );
+      await _sendErrorAndClose('Only SCRAM-SHA-256 authentication is supported.');
+      return;
+    }
+    final offset = mechEnd + 1;
+    if (offset + 4 > payload.length) {
+      await _sendErrorAndClose('Malformed SCRAM client-first message.');
+      return;
+    }
+    final lenBd = ByteData.sublistView(Uint8List.fromList(payload), offset, offset + 4);
+    final clientFirstLen = lenBd.getInt32(0, Endian.big);
+    if (clientFirstLen <= 0 || offset + 4 + clientFirstLen > payload.length) {
+      await _sendErrorAndClose('Invalid SCRAM client-first length.');
+      return;
+    }
+    final clientFirstMsg = utf8.decode(
+      payload.sublist(offset + 4, offset + 4 + clientFirstLen),
+      allowMalformed: false,
+    );
+    // Strip GS2 header: "n,,", "y,,", or "p=...,"
+    final firstComma = clientFirstMsg.indexOf(',');
+    final secondComma =
+        firstComma == -1 ? -1 : clientFirstMsg.indexOf(',', firstComma + 1);
+    if (secondComma == -1) {
+      await _sendErrorAndClose('Invalid SCRAM GS2 header.');
+      return;
+    }
+    _scramClientFirstBare = clientFirstMsg.substring(secondComma + 1);
+    final attrs = _parseScramAttrs(_scramClientFirstBare);
+    final clientNonce = attrs['r'];
+    if (clientNonce == null || clientNonce.isEmpty) {
+      await _sendErrorAndClose('Missing SCRAM client nonce.');
+      return;
+    }
+    final scramUser = attrs['n'];
+    if (scramUser != null && scramUser.isNotEmpty) {
+      _clientUser = _unescapeScramName(scramUser);
+    }
+
+    final serverNonce = base64Encode(CryptoSecurity.generateIv(18));
+    _scramCombinedNonce = '$clientNonce$serverNonce';
+    if (scramCreds != null) {
+      _scramServerFirst =
+          'r=$_scramCombinedNonce,s=${scramCreds!.saltB64},i=${scramCreds!.iterations}';
+      _scramSaltedPassword = null;
+    } else {
+      final salt = CryptoSecurity.generateSalt(16);
+      _scramServerFirst =
+          'r=$_scramCombinedNonce,s=${base64Encode(salt)},i=$_scramIterations';
+      _scramSaltedPassword = _pbkdf2Sha256(password!, salt, _scramIterations, 32);
+    }
+
+    final msgBytes = utf8.encode(_scramServerFirst);
+    final buf = BytesBuilder();
+    buf.addByte(82); // 'R'
+    buf.add(_encodeInt32(8 + msgBytes.length));
+    buf.add(_encodeInt32(11)); // AuthenticationSASLContinue
+    buf.add(msgBytes);
+    _safeAdd(buf.takeBytes());
+    _authState = _PgAuthState.scramFinal;
+  }
+
+  Future<void> _handleScramFinal(List<int> payload) async {
+    final clientFinal = utf8.decode(payload, allowMalformed: false);
+    final proofIdx = clientFinal.indexOf(',p=');
+    if (proofIdx == -1) {
+      db.auditLogger.logSecurityEvent(_clientUser, 'PGWIRE_AUTH_FAILED missing_proof');
+      await _sendErrorAndClose('Authentication failed.');
+      return;
+    }
+    final clientFinalWithoutProof = clientFinal.substring(0, proofIdx);
+    final attrs = _parseScramAttrs(clientFinal);
+    if (attrs['r'] != _scramCombinedNonce) {
+      db.auditLogger.logSecurityEvent(_clientUser, 'PGWIRE_AUTH_FAILED nonce_mismatch');
+      await _sendErrorAndClose('Authentication failed.');
+      return;
+    }
+    final proofB64 = attrs['p'];
+    if (proofB64 == null ||
+        proofB64.isEmpty ||
+        (_scramSaltedPassword == null && scramCreds == null)) {
+      await _sendErrorAndClose('Authentication failed.');
+      return;
+    }
+    if (expectedUsername.isNotEmpty && _clientUser != expectedUsername) {
+      db.auditLogger.logSecurityEvent(_clientUser, 'PGWIRE_AUTH_FAILED user_mismatch');
+      await _sendErrorAndClose('Authentication failed.');
+      return;
+    }
+    late final Uint8List clientProof;
+    try {
+      clientProof = Uint8List.fromList(base64Decode(proofB64));
+    } catch (_) {
+      await _sendErrorAndClose('Authentication failed.');
+      return;
+    }
+    if (clientProof.length != 32) {
+      await _sendErrorAndClose('Authentication failed.');
+      return;
+    }
+
+    late final Uint8List storedKey;
+    late final Uint8List serverKey;
+    if (scramCreds != null) {
+      storedKey = scramCreds!.storedKey;
+      serverKey = scramCreds!.serverKey;
+    } else {
+      final salted = _scramSaltedPassword!;
+      final clientKey = Uint8List.fromList(
+        Hmac(sha256, salted).convert(utf8.encode('Client Key')).bytes,
+      );
+      storedKey = Uint8List.fromList(sha256.convert(clientKey).bytes);
+      serverKey = Uint8List.fromList(
+        Hmac(sha256, salted).convert(utf8.encode('Server Key')).bytes,
+      );
+      CryptoSecurity.wipe(clientKey);
+    }
+    final authMessage = '$_scramClientFirstBare,$_scramServerFirst,$clientFinalWithoutProof';
+    final authMsgBytes = utf8.encode(authMessage);
+    final clientSig = Uint8List.fromList(
+      Hmac(sha256, storedKey).convert(authMsgBytes).bytes,
+    );
+    final recoveredClientKey = Uint8List(32);
+    for (int i = 0; i < 32; i++) {
+      recoveredClientKey[i] = clientProof[i] ^ clientSig[i];
+    }
+    final computedStoredKey = Uint8List.fromList(
+      sha256.convert(recoveredClientKey).bytes,
+    );
+    final ok = CryptoSecurity.constantTimeEquals(computedStoredKey, storedKey);
+    CryptoSecurity.wipe(recoveredClientKey);
+    if (!ok) {
+      db.auditLogger.logSecurityEvent(_clientUser, 'PGWIRE_AUTH_FAILED invalid_proof');
+      await _sendErrorAndClose('Authentication failed.');
+      return;
+    }
+
+    final serverSig = Hmac(sha256, serverKey).convert(authMsgBytes).bytes;
+    if (scramCreds == null) {
+      CryptoSecurity.wipe(serverKey);
+    }
+
+    final finalPayload = utf8.encode('v=${base64Encode(serverSig)}');
+    final buf = BytesBuilder();
+    buf.addByte(82); // 'R'
+    buf.add(_encodeInt32(8 + finalPayload.length));
+    buf.add(_encodeInt32(12)); // AuthenticationSASLFinal
+    buf.add(finalPayload);
+    _safeAdd(buf.takeBytes());
+
+    db.auditLogger.logSecurityEvent(_clientUser, 'PGWIRE_AUTH_OK scram_sha256');
+    _finishStartup();
+  }
+
   Future<void> _processBuffer() async {
     while (true) {
-      if (!_startupComplete) {
-        if (_awaitingPassword) {
-          if (_buffer.length < 5) return;
-          final msgType = String.fromCharCode(_buffer[0]);
-          final length = _readInt32(1);
-          if (length < 4 || length > maxMessageBytes) {
-            await _sendErrorAndClose('Invalid authentication message length.');
-            return;
-          }
-          if (_buffer.length < length + 1) return;
-          final payload = _buffer.sublist(5, length + 1);
-          _buffer.removeRange(0, length + 1);
-          if (msgType != 'p') {
-            await _sendErrorAndClose('Password message required.');
-            return;
-          }
-          final provided = utf8.decode(payload, allowMalformed: true).replaceAll('\x00', '');
-          final ok = CryptoSecurity.constantTimeEquals(
-            utf8.encode(provided),
-            utf8.encode(password!),
-          );
-          if (!ok) {
-            await _sendErrorAndClose('Authentication failed.');
-            return;
-          }
-          _finishStartup();
-          continue;
+      if (_authState == _PgAuthState.scramFirst ||
+          _authState == _PgAuthState.scramFinal) {
+        if (_buffer.length < 5) return;
+        final msgType = String.fromCharCode(_buffer[0]);
+        final length = _readInt32(1);
+        if (length < 4 || length > maxMessageBytes) {
+          await _sendErrorAndClose('Invalid authentication message length.');
+          return;
         }
+        if (_buffer.length < length + 1) return;
+        final payload = _buffer.sublist(5, length + 1);
+        _buffer.removeRange(0, length + 1);
+        if (msgType != 'p') {
+          await _sendErrorAndClose('SASL password message required.');
+          return;
+        }
+        if (_authState == _PgAuthState.scramFirst) {
+          await _handleScramFirst(payload);
+        } else {
+          await _handleScramFinal(payload);
+        }
+        if (_closed) return;
+        continue;
+      }
 
+      if (_authState == _PgAuthState.startup) {
         if (_buffer.length < 8) return;
         final length = _readInt32(0);
         if (length < 8 || length > maxMessageBytes) {
@@ -275,147 +701,669 @@ class _PgConnectionHandler {
           }
         }
 
-        // Complete startup
+        final startupBody = _buffer.sublist(8, length);
         _buffer.removeRange(0, length);
+        final params = _parseStartupParams(startupBody);
+        if (params['user'] != null && params['user']!.isNotEmpty) {
+          _clientUser = params['user']!;
+        }
+
         if (password != null && password!.isNotEmpty) {
-          _awaitingPassword = true;
+          final mechBytes = utf8.encode('SCRAM-SHA-256\x00\x00');
           final buf = BytesBuilder();
           buf.addByte(82); // 'R'
-          buf.add(_encodeInt32(8));
-          buf.add(_encodeInt32(3)); // AuthenticationCleartextPassword
+          buf.add(_encodeInt32(8 + mechBytes.length));
+          buf.add(_encodeInt32(10)); // AuthenticationSASL
+          buf.add(mechBytes);
           _safeAdd(buf.takeBytes());
+          _authState = _PgAuthState.scramFirst;
           continue;
         }
         _finishStartup();
-      } else {
-        if (_buffer.length < 5) return;
-        final msgType = String.fromCharCode(_buffer[0]);
-        final length = _readInt32(1);
-        if (length < 4 || length > maxMessageBytes) {
-          await _sendErrorAndClose('Invalid message length.');
-          return;
-        }
-        if (length + 1 > _buffer.length) return;
+        continue;
+      }
 
-        final payload = _buffer.sublist(5, length + 1);
-        _buffer.removeRange(0, length + 1);
+      // Authenticated message loop
+      if (_buffer.length < 5) return;
+      final msgType = String.fromCharCode(_buffer[0]);
+      final length = _readInt32(1);
+      if (length < 4 || length > maxMessageBytes) {
+        await _sendErrorAndClose('Invalid message length.');
+        return;
+      }
+      if (length + 1 > _buffer.length) return;
 
-        if (msgType == 'Q') {
-          // Simple Query
-          final query = utf8.decode(payload).replaceAll('\x00', '');
-          await _handleQuery(query, sendReady: true);
-        } else if (msgType == 'P') {
-          // Parse
-          int zeroIdx = payload.indexOf(0);
-          String query;
-          if (zeroIdx == -1) {
-            query = utf8.decode(payload, allowMalformed: true);
-          } else {
-            int nextZeroIdx = payload.indexOf(0, zeroIdx + 1);
-            query = nextZeroIdx == -1
-                ? utf8.decode(payload.sublist(zeroIdx + 1), allowMalformed: true)
-                : utf8.decode(payload.sublist(zeroIdx + 1, nextZeroIdx), allowMalformed: true);
-          }
-          if (query.isNotEmpty) {
-            _lastQuery = query;
-          }
-          final buf = BytesBuilder();
-          buf.addByte(49); // '1' ParseComplete
-          buf.add(_encodeInt32(4));
-          _safeAdd(buf.takeBytes());
-        } else if (msgType == 'B') {
-          // Bind
-          final buf = BytesBuilder();
-          buf.addByte(50); // '2' BindComplete
-          buf.add(_encodeInt32(4));
-          _safeAdd(buf.takeBytes());
-        } else if (msgType == 'D') {
-          // Describe
-          final paramDesc = BytesBuilder();
-          paramDesc.addByte(116); // 't'
-          paramDesc.add(_encodeInt32(6));
-          paramDesc.add(_encodeInt16(0));
-          _safeAdd(paramDesc.takeBytes());
+      final payload = _buffer.sublist(5, length + 1);
+      _buffer.removeRange(0, length + 1);
 
-          final noData = BytesBuilder();
-          noData.addByte(110); // 'n'
-          noData.add(_encodeInt32(4));
-          _safeAdd(noData.takeBytes());
-        } else if (msgType == 'E') {
-          // Execute
-          await _handleQuery(_lastQuery, sendReady: false);
-        } else if (msgType == 'S') {
-          // Sync
-          _sendReadyForQuery();
-        } else if (msgType == 'X') {
-          // Terminate
-          _cleanup();
-          await _safeClose();
-          return;
-        }
+      if (msgType == 'Q') {
+        final query = utf8.decode(payload).replaceAll('\x00', '');
+        await _handleQuery(query, sendReady: true);
+      } else if (msgType == 'P') {
+        _handleParse(payload);
+      } else if (msgType == 'B') {
+        _handleBind(payload);
+      } else if (msgType == 'D') {
+        _handleDescribe(payload);
+      } else if (msgType == 'E') {
+        await _handleExecute(payload);
+      } else if (msgType == 'C') {
+        _handleClose(payload);
+      } else if (msgType == 'S') {
+        _sendReadyForQuery();
+      } else if (msgType == 'X') {
+        _cleanup();
+        await _safeClose();
+        return;
       }
     }
   }
 
-  Future<void> _handleQuery(String query, {bool sendReady = true}) async {
-    try {
-      final result = await interpreter.executeScript(query);
-
-      // RowDescription 'T'
-      if (result.columns.isNotEmpty) {
-        final buf = BytesBuilder();
-        buf.addByte(84); // 'T'
-
-        final msgBuf = BytesBuilder();
-        msgBuf.add(_encodeInt16(result.columns.length));
-
-        for (final col in result.columns) {
-          msgBuf.add(utf8.encode(col));
-          msgBuf.addByte(0);
-          msgBuf.add(_encodeInt32(0)); // tableOid
-          msgBuf.add(_encodeInt16(0)); // colOid
-          msgBuf.add(_encodeInt32(25)); // typeOid (25 = text)
-          msgBuf.add(_encodeInt16(-1)); // typeSize
-          msgBuf.add(_encodeInt32(-1)); // typeModifier
-          msgBuf.add(_encodeInt16(0)); // formatCode
+  /// Translates PostgreSQL `$1`, `$2`, ... placeholders outside string literals
+  /// into positional `?` markers and records the 0-based parameter order.
+  static ({String sql, List<int> paramOrder, int paramCount}) _rewritePlaceholders(
+    String query,
+  ) {
+    final sb = StringBuffer();
+    final paramOrder = <int>[];
+    int maxIdx = 0;
+    int qCount = 0;
+    bool inSingle = false;
+    bool inDouble = false;
+    for (int i = 0; i < query.length; i++) {
+      final ch = query[i];
+      if (ch == "'" && !inDouble) {
+        sb.write(ch);
+        if (inSingle && i + 1 < query.length && query[i + 1] == "'") {
+          sb.write("'");
+          i++;
+        } else {
+          inSingle = !inSingle;
         }
-
-        buf.add(_encodeInt32(msgBuf.length + 4));
-        buf.add(msgBuf.takeBytes());
-        _safeAdd(buf.takeBytes());
+      } else if (ch == '"' && !inSingle) {
+        sb.write(ch);
+        inDouble = !inDouble;
+      } else if (!inSingle && !inDouble && ch == r'$') {
+        int j = i + 1;
+        while (j < query.length &&
+            query.codeUnitAt(j) >= 48 &&
+            query.codeUnitAt(j) <= 57) {
+          j++;
+        }
+        if (j > i + 1) {
+          final n = int.parse(query.substring(i + 1, j));
+          if (n > maxIdx) maxIdx = n;
+          paramOrder.add(n - 1);
+          sb.write('?');
+          i = j - 1;
+        } else {
+          sb.write(ch);
+        }
+      } else if (!inSingle && !inDouble && ch == '?') {
+        paramOrder.add(qCount);
+        qCount++;
+        if (qCount > maxIdx) maxIdx = qCount;
+        sb.write('?');
+      } else {
+        sb.write(ch);
       }
+    }
+    return (sql: sb.toString(), paramOrder: paramOrder, paramCount: maxIdx);
+  }
 
-      // DataRow 'D'
-      for (final row in result.rows) {
-        final buf = BytesBuilder();
-        buf.addByte(68); // 'D'
+  void _handleParse(List<int> payload) {
+    int zeroIdx = payload.indexOf(0);
+    String stmtName = '';
+    String query = '';
+    final paramOids = <int>[];
 
-        final msgBuf = BytesBuilder();
-        msgBuf.add(_encodeInt16(row.length));
-
-        for (final val in row) {
-          if (val is DbNull) {
-            msgBuf.add(_encodeInt32(-1));
-          } else {
-            final str = val.toString();
-            final bytes = utf8.encode(str);
-            msgBuf.add(_encodeInt32(bytes.length));
-            msgBuf.add(bytes);
+    if (zeroIdx == -1) {
+      query = utf8.decode(payload, allowMalformed: true);
+    } else {
+      stmtName = utf8.decode(payload.sublist(0, zeroIdx), allowMalformed: true);
+      int qStart = zeroIdx + 1;
+      int qEnd = payload.indexOf(0, qStart);
+      if (qEnd == -1) {
+        query = utf8.decode(payload.sublist(qStart), allowMalformed: true);
+      } else {
+        query = utf8.decode(payload.sublist(qStart, qEnd), allowMalformed: true);
+        int pos = qEnd + 1;
+        if (pos + 2 <= payload.length) {
+          final bd = ByteData.sublistView(Uint8List.fromList(payload));
+          final numTypes = bd.getInt16(pos, Endian.big);
+          pos += 2;
+          for (int i = 0; i < numTypes && pos + 4 <= payload.length; i++) {
+            paramOids.add(bd.getInt32(pos, Endian.big));
+            pos += 4;
           }
         }
+      }
+    }
 
-        buf.add(_encodeInt32(msgBuf.length + 4));
-        buf.add(msgBuf.takeBytes());
-        _safeAdd(buf.takeBytes());
+    final rw = _rewritePlaceholders(query);
+    while (paramOids.length < rw.paramCount) {
+      paramOids.add(0);
+    }
+    _preparedStatements[stmtName] = _PgPreparedStatement(
+      name: stmtName,
+      rawQuery: query,
+      rewrittenSql: rw.sql,
+      paramOrder: rw.paramOrder,
+      paramOids: paramOids,
+      paramCount: rw.paramCount,
+    );
+
+    final buf = BytesBuilder();
+    buf.addByte(49); // '1' ParseComplete
+    buf.add(_encodeInt32(4));
+    _safeAdd(buf.takeBytes());
+  }
+
+  static DbValue _decodeBindParam(List<int> raw, int formatCode, int oid) {
+    if (formatCode == 1) {
+      final bytes = Uint8List.fromList(raw);
+      final bd = ByteData.sublistView(bytes);
+      switch (oid) {
+        case 21: // int2
+          if (bytes.length >= 2) return DbInt(bd.getInt16(0, Endian.big));
+          break;
+        case 23: // int4
+          if (bytes.length >= 4) return DbInt(bd.getInt32(0, Endian.big));
+          break;
+        case 20: // int8
+          if (bytes.length >= 8) return DbInt(bd.getInt64(0, Endian.big));
+          break;
+        case 700: // float4
+          if (bytes.length >= 4) return DbDouble(bd.getFloat32(0, Endian.big));
+          break;
+        case 701: // float8
+          if (bytes.length >= 8) return DbDouble(bd.getFloat64(0, Endian.big));
+          break;
+        case 16: // bool
+          if (bytes.isNotEmpty) return DbBool(bytes[0] != 0);
+          break;
+        case 17: // bytea
+          return DbBlob(bytes);
+      }
+      return DbBlob(bytes);
+    }
+
+    final str = utf8.decode(raw, allowMalformed: true);
+    switch (oid) {
+      case 20:
+      case 21:
+      case 23:
+        final v = int.tryParse(str);
+        if (v != null) return DbInt(v);
+        break;
+      case 700:
+      case 701:
+      case 1700:
+        final v = double.tryParse(str);
+        if (v != null) return DbDouble(v);
+        break;
+      case 16:
+        return DbBool(str == 't' || str == 'true' || str == '1');
+      case 114:
+      case 3802:
+        try {
+          return DbJson(jsonDecode(str));
+        } catch (_) {}
+        break;
+      case 2950:
+        return DbUuid(str);
+    }
+    return DbText(str);
+  }
+
+  void _handleBind(List<int> payload) {
+    final pEnd = payload.indexOf(0);
+    if (pEnd == -1) {
+      _sendErrorResponse('Malformed Bind message.');
+      return;
+    }
+    final portalName = utf8.decode(payload.sublist(0, pEnd), allowMalformed: true);
+    final sStart = pEnd + 1;
+    final sEnd = payload.indexOf(0, sStart);
+    if (sEnd == -1) {
+      _sendErrorResponse('Malformed Bind statement name.');
+      return;
+    }
+    final stmtName = utf8.decode(payload.sublist(sStart, sEnd), allowMalformed: true);
+    final stmt = _preparedStatements[stmtName];
+    if (stmt == null) {
+      _sendErrorResponse("Prepared statement '$stmtName' does not exist.");
+      return;
+    }
+
+    final bd = ByteData.sublistView(Uint8List.fromList(payload));
+    int pos = sEnd + 1;
+    final paramFormats = <int>[];
+    if (pos + 2 <= payload.length) {
+      final numFormats = bd.getInt16(pos, Endian.big);
+      pos += 2;
+      for (int i = 0; i < numFormats && pos + 2 <= payload.length; i++) {
+        paramFormats.add(bd.getInt16(pos, Endian.big));
+        pos += 2;
+      }
+    }
+
+    final params = <DbValue>[];
+    if (pos + 2 <= payload.length) {
+      final numParams = bd.getInt16(pos, Endian.big);
+      pos += 2;
+      for (int i = 0; i < numParams && pos + 4 <= payload.length; i++) {
+        final len = bd.getInt32(pos, Endian.big);
+        pos += 4;
+        if (len < 0) {
+          params.add(const DbNull());
+        } else {
+          if (pos + len > payload.length) {
+            _sendErrorResponse('Truncated Bind parameter payload.');
+            return;
+          }
+          final fmt = paramFormats.isEmpty
+              ? 0
+              : (paramFormats.length == 1
+                  ? paramFormats[0]
+                  : (i < paramFormats.length ? paramFormats[i] : 0));
+          final oid = i < stmt.paramOids.length ? stmt.paramOids[i] : 0;
+          params.add(_decodeBindParam(payload.sublist(pos, pos + len), fmt, oid));
+          pos += len;
+        }
+      }
+    }
+
+    final resultFormats = <int>[];
+    if (pos + 2 <= payload.length) {
+      final numResFormats = bd.getInt16(pos, Endian.big);
+      pos += 2;
+      for (int i = 0; i < numResFormats && pos + 2 <= payload.length; i++) {
+        resultFormats.add(bd.getInt16(pos, Endian.big));
+        pos += 2;
+      }
+    }
+
+    _portals[portalName] = _PgPortal(
+      name: portalName,
+      stmt: stmt,
+      params: params,
+      resultFormatCodes: resultFormats,
+    );
+
+    final buf = BytesBuilder();
+    buf.addByte(50); // '2' BindComplete
+    buf.add(_encodeInt32(4));
+    _safeAdd(buf.takeBytes());
+  }
+
+  static int _oidForDbValue(DbValue val) {
+    if (val is DbInt) return 20; // int8
+    if (val is DbDouble) return 701; // float8
+    if (val is DbDecimal) return 1700; // numeric
+    if (val is DbBool) return 16; // bool
+    if (val is DbBlob) return 17; // bytea
+    if (val is DbJson) return 114; // json
+    if (val is DbUuid) return 2950; // uuid
+    if (val is DbDateTime) return 1184; // timestamptz
+    return 25; // text
+  }
+
+  List<int> _inferColumnOids(QueryResult result) {
+    final oids = List<int>.filled(result.columns.length, 25);
+    for (int c = 0; c < result.columns.length; c++) {
+      for (final row in result.rows) {
+        if (c < row.length && row[c] is! DbNull) {
+          oids[c] = _oidForDbValue(row[c]);
+          break;
+        }
+      }
+    }
+    return oids;
+  }
+
+  void _sendRowDescription(
+    List<String> columns,
+    List<int> oids, {
+    List<int> resultFormatCodes = const [],
+  }) {
+    final buf = BytesBuilder();
+    buf.addByte(84); // 'T'
+    final msgBuf = BytesBuilder();
+    msgBuf.add(_encodeInt16(columns.length));
+    for (int i = 0; i < columns.length; i++) {
+      final fmt = resultFormatCodes.isEmpty
+          ? 0
+          : (resultFormatCodes.length == 1
+              ? resultFormatCodes[0]
+              : (i < resultFormatCodes.length ? resultFormatCodes[i] : 0));
+      msgBuf.add(utf8.encode(columns[i]));
+      msgBuf.addByte(0);
+      msgBuf.add(_encodeInt32(0)); // tableOid
+      msgBuf.add(_encodeInt16(0)); // colOid
+      msgBuf.add(_encodeInt32(i < oids.length ? oids[i] : 25)); // typeOid
+      msgBuf.add(_encodeInt16(-1)); // typeSize
+      msgBuf.add(_encodeInt32(-1)); // typeModifier
+      msgBuf.add(_encodeInt16(fmt));
+    }
+    buf.add(_encodeInt32(msgBuf.length + 4));
+    buf.add(msgBuf.takeBytes());
+    _safeAdd(buf.takeBytes());
+  }
+
+  static String _commandCompleteTag(String sql, QueryResult result) {
+    final lower = sql.trim().toLowerCase();
+    if (lower.startsWith('insert')) {
+      final m = RegExp(r'(\d+)\s+row').firstMatch(result.message);
+      final n = m != null ? m.group(1)! : '${result.rows.length}';
+      return 'INSERT 0 $n';
+    }
+    if (lower.startsWith('update')) {
+      final m = RegExp(r'(\d+)\s+row').firstMatch(result.message);
+      return 'UPDATE ${m != null ? m.group(1)! : '${result.rows.length}'}';
+    }
+    if (lower.startsWith('delete')) {
+      final m = RegExp(r'(\d+)\s+row').firstMatch(result.message);
+      return 'DELETE ${m != null ? m.group(1)! : '${result.rows.length}'}';
+    }
+    if (lower.startsWith('create table')) return 'CREATE TABLE';
+    if (lower.startsWith('drop table')) return 'DROP TABLE';
+    if (lower.startsWith('alter table')) return 'ALTER TABLE';
+    if (lower.startsWith('begin')) return 'BEGIN';
+    if (lower.startsWith('commit')) return 'COMMIT';
+    if (lower.startsWith('rollback')) return 'ROLLBACK';
+    if (lower.startsWith('set ')) return 'SET';
+    return 'SELECT ${result.rows.length}';
+  }
+
+  QueryResult? _tryHandleDriverCompatQuery(String query) {
+    final trimmed = query.trim();
+    final clean = trimmed.endsWith(';')
+        ? trimmed.substring(0, trimmed.length - 1).trim()
+        : trimmed;
+    final lower = clean.toLowerCase();
+
+    // Standard PostgreSQL client SET session options (never intercept SET USER / ENGINE_OPTION)
+    if (lower.startsWith('set ') &&
+        !lower.startsWith('set user') &&
+        !lower.startsWith('set current_user') &&
+        !lower.startsWith('set engine_option')) {
+      if (lower.startsWith('set client_encoding') ||
+          lower.startsWith('set application_name') ||
+          lower.startsWith('set extra_float_digits') ||
+          lower.startsWith('set timezone') ||
+          lower.startsWith('set search_path') ||
+          lower.startsWith('set standard_conforming_strings') ||
+          lower.startsWith('set datestyle')) {
+        return QueryResult(columns: [], rows: [], message: 'SET');
+      }
+    }
+
+    if (lower.startsWith('show ')) {
+      final param = lower.substring(5).trim();
+      switch (param) {
+        case 'server_version':
+          return QueryResult(columns: ['server_version'], rows: [[DbText('15.0')]], message: '1 row');
+        case 'server_encoding':
+          return QueryResult(columns: ['server_encoding'], rows: [[DbText('UTF8')]], message: '1 row');
+        case 'client_encoding':
+          return QueryResult(columns: ['client_encoding'], rows: [[DbText('UTF8')]], message: '1 row');
+        case 'standard_conforming_strings':
+          return QueryResult(columns: ['standard_conforming_strings'], rows: [[DbText('on')]], message: '1 row');
+        case 'timezone':
+          return QueryResult(columns: ['TimeZone'], rows: [[DbText('UTC')]], message: '1 row');
+        case 'integer_datetimes':
+          return QueryResult(columns: ['integer_datetimes'], rows: [[DbText('on')]], message: '1 row');
+      }
+    }
+
+    if (lower.contains('information_schema.tables')) {
+      final rows = db.catalog.tables.keys
+          .map((t) => <DbValue>[DbText('public'), DbText(t), DbText('BASE TABLE')])
+          .toList();
+      return QueryResult(
+        columns: ['table_schema', 'table_name', 'table_type'],
+        rows: rows,
+        message: '${rows.length} rows',
+      );
+    }
+
+    if (lower.contains('pg_catalog.pg_tables')) {
+      final rows = db.catalog.tables.keys
+          .map((t) => <DbValue>[DbText('public'), DbText(t), DbText('postgres')])
+          .toList();
+      return QueryResult(
+        columns: ['schemaname', 'tablename', 'tableowner'],
+        rows: rows,
+        message: '${rows.length} rows',
+      );
+    }
+
+    return null;
+  }
+
+  void _handleDescribe(List<int> payload) {
+    if (payload.isEmpty) {
+      _sendErrorResponse('Malformed Describe message.');
+      return;
+    }
+    final kind = String.fromCharCode(payload[0]);
+    final nameEnd = payload.indexOf(0, 1);
+    final name = nameEnd == -1
+        ? utf8.decode(payload.sublist(1), allowMalformed: true)
+        : utf8.decode(payload.sublist(1, nameEnd), allowMalformed: true);
+
+    if (kind == 'S') {
+      final stmt = _preparedStatements[name];
+      if (stmt == null) {
+        _sendErrorResponse("Prepared statement '$name' does not exist.");
+        return;
+      }
+      final paramDesc = BytesBuilder();
+      paramDesc.addByte(116); // 't' ParameterDescription
+      paramDesc.add(_encodeInt32(6 + stmt.paramCount * 4));
+      paramDesc.add(_encodeInt16(stmt.paramCount));
+      for (int i = 0; i < stmt.paramCount; i++) {
+        final oid = i < stmt.paramOids.length && stmt.paramOids[i] != 0
+            ? stmt.paramOids[i]
+            : 25;
+        paramDesc.add(_encodeInt32(oid));
+      }
+      _safeAdd(paramDesc.takeBytes());
+
+      final noData = BytesBuilder();
+      noData.addByte(110); // 'n' NoData
+      noData.add(_encodeInt32(4));
+      _safeAdd(noData.takeBytes());
+      return;
+    }
+
+    if (kind == 'P') {
+      final portal = _portals[name];
+      if (portal == null) {
+        _sendErrorResponse("Portal '$name' does not exist.");
+        return;
+      }
+      final cached = portal.cachedResult;
+      if (cached != null && cached.columns.isNotEmpty) {
+        _sendRowDescription(
+          cached.columns,
+          _inferColumnOids(cached),
+          resultFormatCodes: portal.resultFormatCodes,
+        );
+      } else {
+        final noData = BytesBuilder();
+        noData.addByte(110); // 'n' NoData
+        noData.add(_encodeInt32(4));
+        _safeAdd(noData.takeBytes());
+      }
+    }
+  }
+
+  Future<void> _handleExecute(List<int> payload) async {
+    final nameEnd = payload.indexOf(0);
+    if (nameEnd == -1) {
+      _sendErrorResponse('Malformed Execute message.');
+      return;
+    }
+    final portalName = utf8.decode(payload.sublist(0, nameEnd), allowMalformed: true);
+    int maxRows = 0;
+    if (nameEnd + 5 <= payload.length) {
+      final bd = ByteData.sublistView(
+        Uint8List.fromList(payload),
+        nameEnd + 1,
+        nameEnd + 5,
+      );
+      maxRows = bd.getInt32(0, Endian.big);
+    }
+    final portal = _portals[portalName];
+    if (portal == null) {
+      _sendErrorResponse("Portal '$portalName' does not exist.");
+      return;
+    }
+
+    try {
+      QueryResult result;
+      if (portal.cachedResult != null) {
+        result = portal.cachedResult!;
+      } else {
+        final compat = _tryHandleDriverCompatQuery(portal.stmt.rewrittenSql);
+        if (compat != null) {
+          result = compat;
+        } else if (portal.params.isNotEmpty || portal.stmt.paramCount > 0) {
+          final mappedParams = <DbValue>[];
+          for (final origIdx in portal.stmt.paramOrder) {
+            if (origIdx >= 0 && origIdx < portal.params.length) {
+              mappedParams.add(portal.params[origIdx]);
+            } else {
+              mappedParams.add(const DbNull());
+            }
+          }
+          final prepared = db.prepare(portal.stmt.rewrittenSql);
+          result = prepared.executeSync(mappedParams);
+        } else {
+          result = await interpreter.executeScript(portal.stmt.rewrittenSql);
+        }
+        portal.cachedResult = result;
+        portal.rowOffset = 0;
       }
 
-      // CommandComplete 'C'
-      _sendCommandComplete('SELECT ${result.rows.length}');
+      if (portal.rowOffset == 0 && result.columns.isNotEmpty) {
+        _sendRowDescription(
+          result.columns,
+          _inferColumnOids(result),
+          resultFormatCodes: portal.resultFormatCodes,
+        );
+      }
+
+      final start = portal.rowOffset;
+      final remaining = result.rows.length - start;
+      final sendCount =
+          (maxRows > 0 && remaining > maxRows) ? maxRows : remaining;
+      for (int i = 0; i < sendCount; i++) {
+        _sendDataRow(
+          result.rows[start + i],
+          resultFormatCodes: portal.resultFormatCodes,
+        );
+      }
+      portal.rowOffset = start + sendCount;
+
+      if (maxRows > 0 && portal.rowOffset < result.rows.length) {
+        final susp = BytesBuilder();
+        susp.addByte(115); // 's' PortalSuspended
+        susp.add(_encodeInt32(4));
+        _safeAdd(susp.takeBytes());
+      } else {
+        _sendCommandComplete(
+          _commandCompleteTag(portal.stmt.rewrittenSql, result),
+        );
+      }
+    } catch (e) {
+      _sendErrorResponse(e.toString());
+    }
+  }
+
+  void _handleClose(List<int> payload) {
+    if (payload.isNotEmpty) {
+      final kind = String.fromCharCode(payload[0]);
+      final nameEnd = payload.indexOf(0, 1);
+      final name = nameEnd == -1
+          ? utf8.decode(payload.sublist(1), allowMalformed: true)
+          : utf8.decode(payload.sublist(1, nameEnd), allowMalformed: true);
+      if (kind == 'S') {
+        _preparedStatements.remove(name);
+      } else if (kind == 'P') {
+        _portals.remove(name);
+      }
+    }
+    final buf = BytesBuilder();
+    buf.addByte(51); // '3' CloseComplete
+    buf.add(_encodeInt32(4));
+    _safeAdd(buf.takeBytes());
+  }
+
+  static List<int> _encodeBinaryValue(DbValue val) {
+    if (val is DbInt) {
+      final bd = ByteData(8)..setInt64(0, val.value, Endian.big);
+      return bd.buffer.asUint8List();
+    }
+    if (val is DbDouble) {
+      final bd = ByteData(8)..setFloat64(0, val.value, Endian.big);
+      return bd.buffer.asUint8List();
+    }
+    if (val is DbBool) {
+      return [val.value ? 1 : 0];
+    }
+    if (val is DbBlob) {
+      return val.value;
+    }
+    return utf8.encode(val.toString());
+  }
+
+  void _sendDataRow(
+    List<DbValue> row, {
+    List<int> resultFormatCodes = const [],
+  }) {
+    final buf = BytesBuilder();
+    buf.addByte(68); // 'D'
+    final msgBuf = BytesBuilder();
+    msgBuf.add(_encodeInt16(row.length));
+    for (int i = 0; i < row.length; i++) {
+      final val = row[i];
+      if (val is DbNull) {
+        msgBuf.add(_encodeInt32(-1));
+      } else {
+        final fmt = resultFormatCodes.isEmpty
+            ? 0
+            : (resultFormatCodes.length == 1
+                ? resultFormatCodes[0]
+                : (i < resultFormatCodes.length ? resultFormatCodes[i] : 0));
+        final bytes = fmt == 1
+            ? _encodeBinaryValue(val)
+            : utf8.encode(val.toString());
+        msgBuf.add(_encodeInt32(bytes.length));
+        msgBuf.add(bytes);
+      }
+    }
+    buf.add(_encodeInt32(msgBuf.length + 4));
+    buf.add(msgBuf.takeBytes());
+    _safeAdd(buf.takeBytes());
+  }
+
+  Future<void> _handleQuery(String query, {bool sendReady = true}) async {
+    try {
+      final result = _tryHandleDriverCompatQuery(query) ??
+          await interpreter.executeScript(query);
+      if (result.columns.isNotEmpty) {
+        _sendRowDescription(result.columns, _inferColumnOids(result));
+      }
+      for (final row in result.rows) {
+        _sendDataRow(row);
+      }
+      _sendCommandComplete(_commandCompleteTag(query, result));
       if (sendReady) _sendReadyForQuery();
     } catch (e) {
-      // ErrorResponse 'E'
       _sendErrorResponse(e.toString());
-
       if (sendReady) _sendReadyForQuery();
     }
   }
@@ -423,18 +1371,14 @@ class _PgConnectionHandler {
   void _sendErrorResponse(String message) {
     final buf = BytesBuilder();
     buf.addByte(69); // 'E'
-
     final msgBuf = BytesBuilder();
     msgBuf.addByte(83); // Severity
     msgBuf.add(utf8.encode('ERROR'));
     msgBuf.addByte(0);
-
     msgBuf.addByte(77); // Message
     msgBuf.add(utf8.encode(message));
     msgBuf.addByte(0);
-
-    msgBuf.addByte(0); // null terminator
-
+    msgBuf.addByte(0);
     buf.add(_encodeInt32(msgBuf.length + 4));
     buf.add(msgBuf.takeBytes());
     _safeAdd(buf.takeBytes());
@@ -443,7 +1387,7 @@ class _PgConnectionHandler {
   void _sendAuthenticationOk() {
     final buf = BytesBuilder();
     buf.addByte(82); // 'R'
-    buf.add(_encodeInt32(8)); // length
+    buf.add(_encodeInt32(8));
     buf.add(_encodeInt32(0)); // AuthOk
     _safeAdd(buf.takeBytes());
   }
@@ -473,7 +1417,7 @@ class _PgConnectionHandler {
   void _sendReadyForQuery() {
     final buf = BytesBuilder();
     buf.addByte(90); // 'Z'
-    buf.add(_encodeInt32(5)); // length
+    buf.add(_encodeInt32(5));
     buf.addByte(db.cache.isTransactionActive ? 84 : 73); // 'T' in tx, 'I' idle
     _safeAdd(buf.takeBytes());
   }
@@ -481,11 +1425,9 @@ class _PgConnectionHandler {
   void _sendCommandComplete(String tag) {
     final buf = BytesBuilder();
     buf.addByte(67); // 'C'
-
     final msgBuf = BytesBuilder();
     msgBuf.add(utf8.encode(tag));
     msgBuf.addByte(0);
-
     buf.add(_encodeInt32(msgBuf.length + 4));
     buf.add(msgBuf.takeBytes());
     _safeAdd(buf.takeBytes());

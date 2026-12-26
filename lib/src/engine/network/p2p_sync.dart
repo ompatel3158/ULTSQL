@@ -1,3 +1,9 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:crypto/crypto.dart';
+import '../cache/crypto_security.dart';
+
 /// Hybrid Logical Clock (HLC) for physical and logical ordering across peer devices
 class HlcTimestamp implements Comparable<HlcTimestamp> {
   final int millis;
@@ -87,7 +93,6 @@ class CrdtState {
     final curTs = timestamps[key];
     final tombTs = tombstones[key];
 
-    // If a tombstone exists and is newer or equal, ignore update
     if (tombTs != null && tombTs.compareTo(ts) >= 0) {
       return;
     }
@@ -148,6 +153,17 @@ class CrdtState {
     );
   }
 
+  String canonicalJson() {
+    final sortedAddKeys = addSet.keys.toList()..sort();
+    final sortedTsKeys = timestamps.keys.toList()..sort();
+    final sortedTombKeys = tombstones.keys.toList()..sort();
+    return jsonEncode({
+      'addSet': {for (final k in sortedAddKeys) k: addSet[k]},
+      'timestamps': {for (final k in sortedTsKeys) k: timestamps[k]!.toJson()},
+      'tombstones': {for (final k in sortedTombKeys) k: tombstones[k]!.toJson()},
+    });
+  }
+
   Map<String, dynamic> toJson() => {
     'addSet': addSet,
     'timestamps': timestamps.map((k, v) => MapEntry(k, v.toJson())),
@@ -179,13 +195,115 @@ class CrdtState {
   }
 }
 
-/// Peer-to-Peer Offline Multi-Master Sync Node
+/// Peer-to-Peer Offline Multi-Master Sync Node with optional durable snapshot
+/// persistence (including `ULTENV2\0` encryption) and HMAC-SHA256 state signing.
 class P2pSyncNode {
   final String nodeId;
   final CrdtState localState = CrdtState();
   HlcTimestamp? _lastHlc;
 
   P2pSyncNode(this.nodeId);
+
+  static String computeStateSignature(CrdtState state, String secret) {
+    return Hmac(sha256, utf8.encode(secret))
+        .convert(utf8.encode(state.canonicalJson()))
+        .toString();
+  }
+
+  static bool verifyStateSignature(
+    CrdtState state,
+    String? signatureHex,
+    String secret,
+  ) {
+    if (signatureHex == null || signatureHex.isEmpty) return false;
+    final expected = computeStateSignature(state, secret);
+    return CryptoSecurity.constantTimeEquals(
+      utf8.encode(expected),
+      utf8.encode(signatureHex),
+    );
+  }
+
+  String signState(String secret) => computeStateSignature(localState, secret);
+
+  /// Atomically saves the local CRDT snapshot to [filePath], optionally encrypted.
+  void saveToFileSync(
+    String filePath, {
+    Uint8List? encryptionKey,
+    Uint8List? authKey,
+  }) {
+    if (identical(0, 0.0)) return;
+    final file = File(filePath);
+    if (!file.parent.existsSync()) {
+      file.parent.createSync(recursive: true);
+    }
+    final payload = Uint8List.fromList(
+      utf8.encode(
+        jsonEncode({
+          'nodeId': nodeId,
+          'lastHlc': _lastHlc?.toJson(),
+          'state': localState.toJson(),
+        }),
+      ),
+    );
+    final bytes = (encryptionKey != null && authKey != null)
+        ? CryptoSecurity.encryptEnvelopeBytes(
+            payload,
+            encryptionKey,
+            authKey,
+            'p2p:snapshot',
+          )
+        : payload;
+    final tmpFile = File('$filePath.tmp');
+    tmpFile.writeAsBytesSync(bytes, flush: true);
+    try {
+      if (file.existsSync()) file.deleteSync();
+      tmpFile.renameSync(filePath);
+    } catch (_) {
+      file.writeAsBytesSync(bytes, flush: true);
+      try {
+        if (tmpFile.existsSync()) tmpFile.deleteSync();
+      } catch (_) {}
+    }
+  }
+
+  /// Loads a persisted CRDT snapshot from [filePath] into [localState].
+  void loadFromFileSync(
+    String filePath, {
+    Uint8List? encryptionKey,
+    Uint8List? authKey,
+  }) {
+    if (identical(0, 0.0)) return;
+    final file = File(filePath);
+    if (!file.existsSync()) return;
+    final raw = file.readAsBytesSync();
+    final plain = (encryptionKey != null && authKey != null)
+        ? CryptoSecurity.decryptEnvelopeBytes(
+            raw,
+            encryptionKey,
+            authKey,
+            'p2p:snapshot',
+            filePath: filePath,
+          )
+        : raw;
+    final data = jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
+    final loaded = CrdtState.fromJson(
+      Map<String, dynamic>.from(data['state'] as Map? ?? const {}),
+    );
+    localState.addSet
+      ..clear()
+      ..addAll(loaded.addSet);
+    localState.timestamps
+      ..clear()
+      ..addAll(loaded.timestamps);
+    localState.tombstones
+      ..clear()
+      ..addAll(loaded.tombstones);
+    if (data['lastHlc'] is Map) {
+      _lastHlc = HlcTimestamp.fromJson(
+        Map<String, dynamic>.from(data['lastHlc'] as Map),
+      );
+    }
+  }
 
   HlcTimestamp nextTimestamp() {
     final ts = HlcTimestamp.now(nodeId, last: _lastHlc);
@@ -205,8 +323,21 @@ class P2pSyncNode {
     localState.delete(key, ts);
   }
 
-  /// Merges remote peer state/delta into local CRDT state using LWW with tombstones
-  bool mergePeerState(CrdtState remoteState) {
+  /// Merges remote peer state/delta into local CRDT state using LWW with tombstones.
+  /// When [clusterSecret] is supplied, [remoteSignature] must match HMAC-SHA256.
+  bool mergePeerState(
+    CrdtState remoteState, {
+    String? clusterSecret,
+    String? remoteSignature,
+  }) {
+    if (clusterSecret != null && clusterSecret.isNotEmpty) {
+      if (!verifyStateSignature(remoteState, remoteSignature, clusterSecret)) {
+        throw const FormatException(
+          'Invalid or missing HMAC-SHA256 signature on remote CRDT state.',
+        );
+      }
+    }
+
     bool stateChanged = false;
 
     // 1. Process remote updates

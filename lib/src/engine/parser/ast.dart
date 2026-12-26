@@ -489,7 +489,28 @@ class RevokeStmt extends Stmt {
 
 class SetUserStmt extends Stmt {
   final String username;
-  SetUserStmt(this.username);
+  final String? password;
+  SetUserStmt(this.username, {this.password});
+}
+
+class CreateUserStmt extends Stmt {
+  final String username;
+  final String password;
+  final bool isAdmin;
+  CreateUserStmt(this.username, this.password, {this.isAdmin = false});
+}
+
+class AlterUserStmt extends Stmt {
+  final String username;
+  final String password;
+  final bool? isAdmin;
+  AlterUserStmt(this.username, this.password, {this.isAdmin});
+}
+
+class DropUserStmt extends Stmt {
+  final String username;
+  final bool ifExists;
+  DropUserStmt(this.username, {this.ifExists = false});
 }
 
 class SetEngineOptionStmt extends Stmt {

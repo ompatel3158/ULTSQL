@@ -37,7 +37,7 @@ void main() {
     await engine.query("CREATE TABLE products (id INT, price DOUBLE);");
     await engine.query("INSERT INTO products VALUES (1, 99.99);");
     
-    final port = await engine.startServer(port: 5436);
+    final port = await engine.startServer(port: 5436, allowInsecureNoAuth: true);
     expect(port, equals(5436));
 
     // Socket client connection

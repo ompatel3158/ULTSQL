@@ -26,7 +26,7 @@ jobs:
         run: dart analyze bin lib --no-fatal-warnings
 
       - name: Run Unit & Integration Tests
-        run: flutter test test/developer_features_test.dart test/reactive_streams_test.dart test/telemetry_flight_recorder_test.dart test/phase_3_4_5_all_features_test.dart test/universal_bindings_test.dart
+        run: flutter test test/developer_features_test.dart test/reactive_streams_test.dart test/telemetry_flight_recorder_test.dart test/phase_3_4_5_all_features_test.dart test/universal_bindings_test.dart test/production_hardening_test.dart
 
   test-windows:
     runs-on: windows-latest

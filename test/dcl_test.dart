@@ -26,10 +26,11 @@ void main() {
   });
 
   test('GRANT, REVOKE, and SET USER privilege control flow', () async {
-    // 1. Create table
+    // 1. Create table and configure password-protected admin account
     await interpreter.executeScript('CREATE TABLE t_perm(a INT, b TEXT);');
-    
-    // 2. Default user is admin (who can insert/select freely)
+    await interpreter.executeScript("CREATE USER 'admin' WITH PASSWORD 'AdminSecret#1' ADMIN;");
+
+    // 2. Default embedded session (no prior users) is admin (who can insert/select freely)
     await interpreter.executeScript("INSERT INTO t_perm VALUES (1, 'Admin Row');");
     final selectAdmin = await interpreter.executeScript('SELECT * FROM t_perm;');
     expect(selectAdmin.rows.length, 1);
@@ -37,6 +38,20 @@ void main() {
     // 3. Switch to non-admin user 'guest'
     await interpreter.executeScript("SET USER 'guest';");
     expect(interpreter.currentUser, 'guest');
+
+    // 3b. Unauthenticated privilege escalation back to admin MUST fail
+    expect(
+      () => interpreter.executeScript("SET USER 'admin';"),
+      throwsA(predicate((e) => e.toString().contains('Permission denied'))),
+    );
+    expect(
+      () => interpreter.executeScript("GRANT SELECT ON t_perm TO 'guest';"),
+      throwsA(predicate((e) => e.toString().contains('Permission denied'))),
+    );
+    expect(
+      () => interpreter.executeScript("SET ENGINE_OPTION 'autovacuum' = OFF;"),
+      throwsA(predicate((e) => e.toString().contains('Permission denied'))),
+    );
 
     // 4. Try select (should fail with permission denied)
     expect(
@@ -50,8 +65,8 @@ void main() {
       throwsA(predicate((e) => e.toString().contains('Permission denied'))),
     );
 
-    // 6. Switch back to admin and GRANT select privilege to guest
-    await interpreter.executeScript("SET USER 'admin';");
+    // 6. Authenticate back as admin with password and GRANT select privilege to guest
+    await interpreter.executeScript("SET USER 'admin' WITH PASSWORD 'AdminSecret#1';");
     await interpreter.executeScript("GRANT SELECT ON t_perm TO 'guest';");
 
     // 7. Switch back to guest and verify SELECT works but INSERT still fails
@@ -65,8 +80,8 @@ void main() {
       throwsA(predicate((e) => e.toString().contains('Permission denied'))),
     );
 
-    // 8. Switch back to admin, GRANT INSERT, and verify guest can insert
-    await interpreter.executeScript("SET USER 'admin';");
+    // 8. Authenticate back as admin, GRANT INSERT, and verify guest can insert
+    await interpreter.executeScript("SET USER 'admin' WITH PASSWORD 'AdminSecret#1';");
     await interpreter.executeScript("GRANT INSERT ON t_perm TO 'guest';");
 
     await interpreter.executeScript("SET USER 'guest';");
@@ -77,8 +92,8 @@ void main() {
     final selectGuestSuccess2 = await interpreter.executeScript('SELECT * FROM t_perm;');
     expect(selectGuestSuccess2.rows.length, 2);
 
-    // 10. Switch back to admin, REVOKE insert, and verify guest is blocked again
-    await interpreter.executeScript("SET USER 'admin';");
+    // 10. Authenticate back as admin, REVOKE insert, and verify guest is blocked again
+    await interpreter.executeScript("SET USER 'admin' WITH PASSWORD 'AdminSecret#1';");
     await interpreter.executeScript("REVOKE INSERT ON t_perm FROM 'guest';");
 
     await interpreter.executeScript("SET USER 'guest';");

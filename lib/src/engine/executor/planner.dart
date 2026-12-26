@@ -952,7 +952,17 @@ class QueryPlanner {
                     }
                   }
                 }
-                if (!isCoveredByIndex) {
+                bool hasHashedCol = false;
+                for (final idxCol in indexColsSet) {
+                  final ci = schema.columnNamesLower.indexOf(idxCol);
+                  if (ci != -1 &&
+                      schema.columnTypes[ci] != DataType.integer &&
+                      schema.columnTypes[ci] != DataType.double) {
+                    hasHashedCol = true;
+                    break;
+                  }
+                }
+                if (!isCoveredByIndex || hasHashedCol) {
                   needFilterNode = true;
                 } else {
                   for (final v in condVars) {

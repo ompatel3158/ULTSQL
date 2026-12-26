@@ -1,18 +1,16 @@
-import 'dart:async';
-import 'dart:convert';
+@Timeout(Duration(minutes: 5))
+library;
+
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ultsql/src/engine/executor/interpreter.dart';
 import 'package:ultsql/src/engine/executor/value.dart';
-import 'package:ultsql/src/engine/storage/catalog.dart';
-import 'package:ultsql/src/engine/storage/btree_index.dart';
 import 'package:ultsql/src/engine/storage/hnsw_index.dart';
+import 'package:ultsql/src/engine/storage/wal_recovery.dart';
 import 'package:ultsql/src/engine/executor/replication.dart';
 import 'package:ultsql/src/engine/cache/crypto_security.dart';
 
-@Timeout(Duration(minutes: 5))
 void main() {
   const dbDir = 'test_spec_db';
   final List<Database> activeDbs = [];
@@ -523,48 +521,24 @@ END;
       // Commit primary transaction (which deletes wal.log)
       await interpreterPrimary.executeScript('COMMIT;');
 
-      // Parse primary's wal.log bytes into WalReplicationRecord list
-      final List<WalReplicationRecord> records = [];
-      int offset = 0;
-      final pageSize = 4096;
-
-      while (offset < walBytes.length) {
-        final type = walBytes[offset];
-        offset += 1;
-
-        if (type == 1) {
-          final jsonLen = ByteData.sublistView(walBytes, offset, offset + 4).getUint32(0, Endian.big);
-          offset += 4;
-          final jsonBytes = walBytes.sublist(offset, offset + jsonLen);
-          offset += jsonLen;
-          final catalogJson = utf8.decode(jsonBytes);
-          records.add(WalReplicationRecord(type: 1, catalogJson: catalogJson));
-        } else if (type == 2) {
-          final pathLen = ByteData.sublistView(walBytes, offset, offset + 4).getUint32(0, Endian.big);
-          offset += 4;
-          final pageId = ByteData.sublistView(walBytes, offset, offset + 4).getUint32(0, Endian.big);
-          offset += 4;
-          final pathBytes = walBytes.sublist(offset, offset + pathLen);
-          offset += pathLen;
-          final filePath = utf8.decode(pathBytes);
-
-          final beforeBytes = walBytes.sublist(offset, offset + pageSize);
-          offset += pageSize;
-
-          final afterBytes = walBytes.sublist(offset, offset + pageSize);
-          offset += pageSize;
-
-          records.add(WalReplicationRecord(
-            type: 2,
-            filePath: filePath,
-            pageId: pageId,
-            beforeData: beforeBytes,
-            afterData: afterBytes,
-          ));
-        } else if (type == 3) {
-          records.add(WalReplicationRecord(type: 3));
-        }
-      }
+      // Parse primary's wal.log bytes using the shared strict WAL frame reader
+      final decodedWal = WalFrameReader.readAll(walBytes, pageSize: 4096);
+      expect(decodedWal.hasCorruptedRecords, isFalse, reason: 'WAL frames must pass CRC32 validation');
+      final List<WalReplicationRecord> records = [
+        for (final frame in decodedWal.records)
+          if (frame.type == 1)
+            WalReplicationRecord(type: 1, catalogJson: frame.extraJson)
+          else if (frame.type == 2 || frame.type == 4)
+            WalReplicationRecord(
+              type: 2,
+              filePath: frame.filePath,
+              pageId: frame.pageId,
+              beforeData: frame.beforeData,
+              afterData: frame.afterData,
+            )
+          else if (frame.type == 3)
+            WalReplicationRecord(type: 3),
+      ];
 
       print('Replicating ${records.length} WAL records to Replica...');
       for (final record in records) {
