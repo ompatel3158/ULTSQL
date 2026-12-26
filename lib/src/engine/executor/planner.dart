@@ -590,7 +590,7 @@ class QueryPlanner {
           );
           scanNode = MemoryScanNode([<String, DbValue>{}]);
         } else {
-          final fileTable = _tryResolveFileTable(tableName);
+          final fileTable = _tryResolveFileTable(stmt.tableName);
           if (fileTable != null) {
             schema = fileTable.$1;
             scanNode = fileTable.$2;
