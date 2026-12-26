@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
+import '../cache/crypto_security.dart';
 
 /// Tamper-evident hash-chained audit logger.
 /// Each line encodes `prevHash -> entryHash` (SHA-256 or HMAC-SHA256 when keyed),
@@ -91,6 +92,35 @@ class AuditLogger {
   /// with immediate synchronous flush to disk.
   void logSecurityEvent(String username, String event) {
     logQuery(username, '[SECURITY] $event', syncFlush: true);
+  }
+
+  /// Verifies an encrypted database's HMAC-chained `audit.log` directly from
+  /// [passphrase] and `security.meta` without opening the database.
+  static bool verifyChainWithPassphrase(String dbPath, String passphrase) {
+    if (dbPath == ':memory:' || identical(0, 0.0)) return true;
+    final metaFile = File('$dbPath/security.meta');
+    if (!metaFile.existsSync()) {
+      throw DatabaseIntegrityException(
+        'Missing security.meta; cannot derive audit HMAC key.',
+        filePath: metaFile.path,
+      );
+    }
+    final json = jsonDecode(metaFile.readAsStringSync()) as Map<String, dynamic>;
+    final salt = base64Decode(json['salt'] as String);
+    final iterations =
+        (json['iterations'] as num?)?.toInt() ?? CryptoSecurity.defaultIterations;
+    final derived = CryptoSecurity.pbkdf2DeriveKeys(
+      passphrase,
+      salt,
+      iterations: iterations,
+    );
+    final auditKey = CryptoSecurity.deriveSubkey(derived.authKey, 'audit.log.hmac');
+    try {
+      return verifyChain(dbPath, hmacKey: auditKey);
+    } finally {
+      CryptoSecurity.wipe(auditKey);
+      derived.wipe();
+    }
   }
 
   /// Verifies the full SHA-256 / HMAC-SHA256 hash chain in `audit.log`.

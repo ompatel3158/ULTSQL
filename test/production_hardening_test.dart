@@ -27,6 +27,28 @@ Future<void> _waitUntil(
   }
 }
 
+/// Parses complete PostgreSQL v3 backend frames (`[type:1][len:4 BE][payload:len-4]`).
+List<({int type, Uint8List payload})> _parsePgFrames(List<int> buf) {
+  final frames = <({int type, Uint8List payload})>[];
+  int off = 0;
+  while (off + 5 <= buf.length) {
+    final type = buf[off];
+    final len = ByteData.sublistView(
+      Uint8List.fromList(buf.sublist(off + 1, off + 5)),
+    ).getInt32(0, Endian.big);
+    if (len < 4 || off + 1 + len > buf.length) break;
+    frames.add((
+      type: type,
+      payload: Uint8List.fromList(buf.sublist(off + 5, off + 1 + len)),
+    ));
+    off += 1 + len;
+  }
+  return frames;
+}
+
+bool _hasPgFrame(List<int> buf, int type) =>
+    _parsePgFrames(buf).any((f) => f.type == type);
+
 Uint8List _pbkdf2Sha256(String password, Uint8List salt, int iterations) {
   final hmac = Hmac(sha256, utf8.encode(password));
   final saltBlock = Uint8List(salt.length + 4)..setRange(0, salt.length, salt);
@@ -350,10 +372,11 @@ void main() {
           ..add(i32(4 + clientFinalBytes.length))
           ..add(clientFinalBytes))
         .takeBytes());
-    await _waitUntil(() => rx.contains(90));
-    // First message is AuthenticationSASLFinal (12), followed by AuthenticationOk (0) and ReadyForQuery ('Z')
-    expect(ByteData.sublistView(Uint8List.fromList(rx), 5, 9).getInt32(0), equals(12));
-    expect(rx.contains(90), isTrue); // 'Z'
+    await _waitUntil(() => _hasPgFrame(rx, 90)); // complete ReadyForQuery ('Z') frame
+    final authFrames = _parsePgFrames(rx);
+    expect(authFrames.first.type, equals(82)); // 'R'
+    expect(ByteData.sublistView(authFrames.first.payload, 0, 4).getInt32(0, Endian.big), equals(12));
+    expect(authFrames.any((f) => f.type == 90), isTrue); // 'Z'
     rx.clear();
 
     // Parse SELECT id, label FROM scores WHERE id = $1
@@ -396,35 +419,32 @@ void main() {
         .takeBytes());
     s.add((BytesBuilder()..addByte(83)..add(i32(4))).takeBytes());
 
-    await _waitUntil(() => rx.contains(90) && rx.contains(68));
-    expect(rx[0], equals(49)); // '1'
-    expect(rx[5], equals(50)); // '2'
-    // Find RowDescription 'T'
-    final tIdx = rx.indexOf(84);
-    expect(tIdx, greaterThan(0));
-    // Verify column 0 ('id') has OID 20 (int8)
-    final tPayloadStart = tIdx + 5 + 2; // skip 'T', len, numCols
-    final idNull = rx.indexOf(0, tPayloadStart);
+    await _waitUntil(() => _hasPgFrame(rx, 90) && _hasPgFrame(rx, 68));
+    final extFrames = _parsePgFrames(rx);
+    expect(extFrames[0].type, equals(49)); // '1' ParseComplete
+    expect(extFrames[1].type, equals(50)); // '2' BindComplete
+    final rowDesc = extFrames.firstWhere((f) => f.type == 84); // 'T'
+    final idNull = rowDesc.payload.indexOf(0, 2);
     final idOid = ByteData.sublistView(
-      Uint8List.fromList(rx),
+      rowDesc.payload,
       idNull + 1 + 4 + 2,
       idNull + 1 + 4 + 2 + 4,
     ).getInt32(0, Endian.big);
     expect(idOid, equals(20));
     // Verify binary int8 value 42 in DataRow 'D'
-    final dIdx = rx.indexOf(68);
-    final col0Len = ByteData.sublistView(Uint8List.fromList(rx), dIdx + 7, dIdx + 11).getInt32(0, Endian.big);
+    final dataRow = extFrames.firstWhere((f) => f.type == 68); // 'D'
+    final col0Len = ByteData.sublistView(dataRow.payload, 2, 6).getInt32(0, Endian.big);
     expect(col0Len, equals(8));
-    final col0Val = ByteData.sublistView(Uint8List.fromList(rx), dIdx + 11, dIdx + 19).getInt64(0, Endian.big);
+    final col0Val = ByteData.sublistView(dataRow.payload, 6, 14).getInt64(0, Endian.big);
     expect(col0Val, equals(42));
-    expect(utf8.decode(rx, allowMalformed: true), contains('answer'));
+    expect(utf8.decode(dataRow.payload, allowMalformed: true), contains('answer'));
     rx.clear();
 
-    // Verify SHOW server_version, information_schema.tables, and CommandComplete INSERT/UPDATE/DELETE tags
+    // Verify SHOW server_version, information_schema.tables, CommandComplete tags, and SQLSTATE 'C'
     Future<String> simpleQuery(String sql) async {
       final qBytes = utf8.encode('$sql\x00');
       s.add((BytesBuilder()..addByte(81)..add(i32(4 + qBytes.length))..add(qBytes)).takeBytes());
-      await _waitUntil(() => rx.contains(90));
+      await _waitUntil(() => _hasPgFrame(rx, 90));
       final text = utf8.decode(rx, allowMalformed: true);
       rx.clear();
       return text;
@@ -434,6 +454,8 @@ void main() {
     expect(await simpleQuery("INSERT INTO scores VALUES (99, 'temp');"), contains('INSERT 0 1'));
     expect(await simpleQuery("UPDATE scores SET label = 'temp2' WHERE id = 99;"), contains('UPDATE 1'));
     expect(await simpleQuery('DELETE FROM scores WHERE id = 99;'), contains('DELETE 1'));
+    final errText = await simpleQuery('SELECT * FROM missing_table_xyz;');
+    expect(errText, contains('C42P01'));
 
     s.destroy();
     await server.stop();
@@ -649,6 +671,8 @@ void main() {
     expect(logText, contains('SELECT * FROM users'));
     expect(logText, isNot(contains('SUPER-SECRET-SSN-999')));
     expect(AuditLogger.verifyChain(dbDir, hmacKey: hmacKey), isTrue);
+    expect(AuditLogger.verifyChainWithPassphrase(dbDir, 'EncAuditPassword#1'), isTrue);
+    expect(AuditLogger.verifyChainWithPassphrase(dbDir, 'WrongPassphrase'), isFalse);
     expect(AuditLogger.verifyChain(dbDir), isFalse); // plain SHA-256 must fail on HMAC log
   });
 

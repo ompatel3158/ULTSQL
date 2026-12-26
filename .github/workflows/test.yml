@@ -26,7 +26,37 @@ jobs:
         run: dart analyze bin lib --no-fatal-warnings
 
       - name: Run Unit & Integration Tests
-        run: flutter test test/developer_features_test.dart test/reactive_streams_test.dart test/telemetry_flight_recorder_test.dart test/phase_3_4_5_all_features_test.dart test/universal_bindings_test.dart test/production_hardening_test.dart
+        run: >
+          flutter test --concurrency=2
+          test/developer_features_test.dart
+          test/reactive_streams_test.dart
+          test/telemetry_flight_recorder_test.dart
+          test/phase_3_4_5_all_features_test.dart
+          test/universal_bindings_test.dart
+          test/production_hardening_test.dart
+          test/dcl_test.dart
+          test/encryption_test.dart
+          test/cybersecurity_tamper_test.dart
+          test/audit_verification_test.dart
+          test/autovacuum_test.dart
+          test/alter_table_test.dart
+          test/alter_table_advanced_test.dart
+          test/btree_test.dart
+          test/hnsw_sql_test.dart
+          test/hnsw_prefilter_test.dart
+          test/ivf_flat_test.dart
+          test/fts_sql_test.dart
+          test/trigram_index_test.dart
+          test/pg_wire_server_test.dart
+          test/pg_wire_extended_test.dart
+          test/pg_wire_concurrent_test.dart
+          test/engine_toggles_cbo_tls_test.dart
+          test/database_locking_test.dart
+          test/raft_consensus_test.dart
+          test/crdt_sync_test.dart
+          test/public_batch_frontdoor_test.dart
+          test/specialist_protocols_spatial_compression_test.dart
+          test/tier_spec_test.dart
 
   test-windows:
     runs-on: windows-latest

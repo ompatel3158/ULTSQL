@@ -1368,12 +1368,52 @@ class _PgConnectionHandler {
     }
   }
 
-  void _sendErrorResponse(String message) {
+  static String _inferSqlState(String message) {
+    final lower = message.toLowerCase();
+    if (lower.contains('authentication failed') ||
+        lower.contains('sasl') ||
+        lower.contains('scram')) {
+      return '28P01'; // invalid_password
+    }
+    if (lower.contains('permission denied')) {
+      return '42501'; // insufficient_privilege
+    }
+    if (lower.contains('does not exist') && lower.contains('table')) {
+      return '42P01'; // undefined_table
+    }
+    if (lower.contains('does not exist') && lower.contains('column') ||
+        lower.contains('unknown column')) {
+      return '42703'; // undefined_column
+    }
+    if (lower.contains('unique') ||
+        lower.contains('duplicate') ||
+        lower.contains('primary key')) {
+      return '23505'; // unique_violation
+    }
+    if (lower.contains('not null')) {
+      return '23502'; // not_null_violation
+    }
+    if (lower.contains('check constraint')) {
+      return '23514'; // check_violation
+    }
+    if (lower.contains('malformed') ||
+        lower.contains('invalid message length') ||
+        lower.contains('invalid startup')) {
+      return '08P01'; // protocol_violation
+    }
+    return 'XX000'; // internal_error
+  }
+
+  void _sendErrorResponse(String message, {String? sqlState}) {
+    final code = sqlState ?? _inferSqlState(message);
     final buf = BytesBuilder();
     buf.addByte(69); // 'E'
     final msgBuf = BytesBuilder();
     msgBuf.addByte(83); // Severity
     msgBuf.add(utf8.encode('ERROR'));
+    msgBuf.addByte(0);
+    msgBuf.addByte(67); // SQLSTATE Code ('C')
+    msgBuf.add(utf8.encode(code));
     msgBuf.addByte(0);
     msgBuf.addByte(77); // Message
     msgBuf.add(utf8.encode(message));
