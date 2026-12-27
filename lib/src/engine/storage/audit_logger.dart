@@ -52,22 +52,59 @@ class AuditLogger {
     return sha256.convert(bytes).toString();
   }
 
+  static final RegExp _hashPattern = RegExp(r'HASH:([0-9a-f]{64})');
+  static final RegExp _rotatedFilePattern =
+      RegExp(r'^audit\.log\.([1-9][0-9]*)$');
+  static final RegExp _linePattern = RegExp(
+    r'^\[([^\]]+)\] USER: ([^|]+) \| PREV:([0-9a-f]{64}) \| HASH:([0-9a-f]{64}) \| QUERY: (.*)$',
+  );
+
+  /// Returns existing audit files ordered oldest-to-newest:
+  /// `audit.log.N ... audit.log.1`, then `audit.log`.
+  static List<File> _orderedAuditFiles(String dbPath) {
+    final dir = Directory(dbPath);
+    if (!dir.existsSync()) return const [];
+    final rotated = <(int, File)>[];
+    File? active;
+    for (final entity in dir.listSync(followLinks: false)) {
+      if (entity is! File) continue;
+      final name = entity.uri.pathSegments.last;
+      if (name == 'audit.log') {
+        active = entity;
+        continue;
+      }
+      final m = _rotatedFilePattern.firstMatch(name);
+      if (m != null) {
+        final idx = int.tryParse(m.group(1)!);
+        if (idx != null) rotated.add((idx, entity));
+      }
+    }
+    rotated.sort((a, b) => b.$1.compareTo(a.$1));
+    return [
+      for (final entry in rotated) entry.$2,
+      ?active,
+    ];
+  }
+
   void _ensureLastHashLoaded() {
     if (_hashLoaded) return;
     _hashLoaded = true;
     if (dbPath == ':memory:' || identical(0, 0.0)) return;
     try {
-      final file = File('$dbPath/audit.log');
-      if (!file.existsSync()) return;
-      final lines = file.readAsLinesSync();
-      for (int i = lines.length - 1; i >= 0; i--) {
-        final line = lines[i].trim();
-        if (line.isEmpty) continue;
-        final m = RegExp(r'HASH:([0-9a-f]{64})').firstMatch(line);
-        if (m != null) {
-          _lastHash = m.group(1)!;
+      // Check newest-to-oldest (audit.log, then audit.log.1, audit.log.2, ...).
+      final files = _orderedAuditFiles(dbPath).reversed;
+      for (final file in files) {
+        final lines = file.readAsLinesSync();
+        for (int i = lines.length - 1; i >= 0; i--) {
+          final line = lines[i].trim();
+          if (line.isEmpty) continue;
+          final m = _hashPattern.firstMatch(line);
+          if (m != null) {
+            _lastHash = m.group(1)!;
+            return;
+          }
+          break;
         }
-        break;
       }
     } catch (_) {}
   }
@@ -109,10 +146,18 @@ class AuditLogger {
   ///
   /// Enforces iteration bounds (`[defaultIterations, 2000000]`) and verifies
   /// `security.meta`'s HMAC and decrypted verification marker before checking
-  /// the audit chain. Throws [DatabaseIntegrityException] if `security.meta`
+  /// the audit chain across rotated segments (`audit.log.N ... audit.log.1`
+  /// then `audit.log`). Optionally pass [startingPrevHash] when older rotated
+  /// segments have been pruned by retention policy.
+  ///
+  /// Throws [DatabaseIntegrityException] if `security.meta`
   /// is missing or has out-of-range PBKDF2 iterations; returns `false` if the
   /// passphrase or HMAC/marker verification fails.
-  static bool verifyChainWithPassphrase(String dbPath, String passphrase) {
+  static bool verifyChainWithPassphrase(
+    String dbPath,
+    String passphrase, {
+    String? startingPrevHash,
+  }) {
     if (dbPath == ':memory:' || identical(0, 0.0)) return true;
     final metaFile = File('$dbPath/security.meta');
     if (!metaFile.existsSync()) {
@@ -186,7 +231,11 @@ class AuditLogger {
           return false;
         }
       }
-      return verifyChain(dbPath, hmacKey: auditKey);
+      return verifyChain(
+        dbPath,
+        hmacKey: auditKey,
+        startingPrevHash: startingPrevHash,
+      );
     } finally {
       aes.wipe();
       CryptoSecurity.wipe(metaAuthKey);
@@ -196,40 +245,52 @@ class AuditLogger {
     }
   }
 
-  /// Verifies the full SHA-256 / HMAC-SHA256 hash chain in `audit.log`.
-  static bool verifyChain(String dbPath, {Uint8List? hmacKey}) {
+  /// Verifies the full SHA-256 / HMAC-SHA256 hash chain across rotated
+  /// segments (`audit.log.N ... audit.log.1`) and `audit.log`.
+  ///
+  /// Optionally pass [startingPrevHash] (the last verified `HASH` of the most
+  /// recently pruned segment) when verifying after retention deletion.
+  static bool verifyChain(
+    String dbPath, {
+    Uint8List? hmacKey,
+    String? startingPrevHash,
+  }) {
     if (dbPath == ':memory:' || identical(0, 0.0)) return true;
-    final file = File('$dbPath/audit.log');
-    if (!file.existsSync()) return true;
-    final lines = file.readAsLinesSync();
-    String expectedPrev = genesisHash;
-    final pattern = RegExp(
-      r'^\[([^\]]+)\] USER: ([^|]+) \| PREV:([0-9a-f]{64}) \| HASH:([0-9a-f]{64}) \| QUERY: (.*)$',
-    );
-    for (final raw in lines) {
-      final line = raw.trim();
-      if (line.isEmpty) continue;
-      final match = pattern.firstMatch(line);
-      if (match == null) return false;
-      final ts = match.group(1)!;
-      final user = match.group(2)!.trim();
-      final prev = match.group(3)!;
-      final hash = match.group(4)!;
-      final query = match.group(5)!;
-      if (prev != expectedPrev) return false;
-      final computed = _computeEntryHash(prev, ts, user, query, hmacKey);
-      if (computed != hash) return false;
-      expectedPrev = hash;
+    final files = _orderedAuditFiles(dbPath);
+    if (files.isEmpty) return true;
+    String expectedPrev = startingPrevHash ?? genesisHash;
+    for (final file in files) {
+      final lines = file.readAsLinesSync();
+      for (final raw in lines) {
+        final line = raw.trim();
+        if (line.isEmpty) continue;
+        final match = _linePattern.firstMatch(line);
+        if (match == null) return false;
+        final ts = match.group(1)!;
+        final user = match.group(2)!.trim();
+        final prev = match.group(3)!;
+        final hash = match.group(4)!;
+        final query = match.group(5)!;
+        if (prev != expectedPrev) return false;
+        final computed = _computeEntryHash(prev, ts, user, query, hmacKey);
+        if (computed != hash) return false;
+        expectedPrev = hash;
+      }
     }
     return true;
   }
 
   /// Rotates `audit.log` -> `audit.log.1` ... `audit.log.<maxRotatedFiles>`
-  /// when [maxLogBytes] is configured and exceeded. Preserves `_lastHash` so
-  /// entries written to the new file remain cryptographically chained.
+  /// when [maxLogBytes] is configured and exceeded and [maxRotatedFiles] > 0.
+  /// Preserves `_lastHash` so entries written to the new file remain
+  /// cryptographically chained.
   void rotateIfNeededSync() {
     final limit = maxLogBytes;
-    if (limit == null || limit <= 0 || dbPath == ':memory:' || identical(0, 0.0)) {
+    if (limit == null ||
+        limit <= 0 ||
+        maxRotatedFiles <= 0 ||
+        dbPath == ':memory:' ||
+        identical(0, 0.0)) {
       return;
     }
     final file = File('$dbPath/audit.log');

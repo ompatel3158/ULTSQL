@@ -697,15 +697,71 @@ void main() {
     );
     metaFile.writeAsStringSync(origMeta);
 
-    // Rotation preserves hash chaining across audit.log -> audit.log.1
+    // Rotation preserves hash chaining across audit.log.N ... audit.log.1 -> audit.log
     final rotDir = '${tmpDir.path}/audit_rot';
-    final logger = AuditLogger(rotDir, maxLogBytes: 256, maxRotatedFiles: 3);
-    for (int i = 0; i < 6; i++) {
+    final logger = AuditLogger(rotDir, maxLogBytes: 256, maxRotatedFiles: 5);
+    for (int i = 0; i < 8; i++) {
       logger.logSecurityEvent('admin', 'ROTATE_EVENT_$i');
     }
     logger.closeSync();
-    expect(File('$rotDir/audit.log.1').existsSync(), isTrue);
-    expect(File('$rotDir/audit.log').existsSync(), isTrue);
+    final rot2 = File('$rotDir/audit.log.2');
+    final rot1 = File('$rotDir/audit.log.1');
+    final curLog = File('$rotDir/audit.log');
+    expect(rot2.existsSync(), isTrue);
+    expect(rot1.existsSync(), isTrue);
+    expect(curLog.existsSync(), isTrue);
+    expect(AuditLogger.verifyChain(rotDir), isTrue);
+
+    // Reopening after rotation continues chaining from the newest segment
+    final reopened = AuditLogger(rotDir, maxLogBytes: 256, maxRotatedFiles: 5);
+    reopened.logSecurityEvent('admin', 'ROTATE_EVENT_REOPENED');
+    reopened.closeSync();
+    expect(AuditLogger.verifyChain(rotDir), isTrue);
+
+    // Tampering with an older rotated segment must break verification
+    final origRot1 = rot1.readAsStringSync();
+    rot1.writeAsStringSync(origRot1.replaceFirst('ROTATE_EVENT_', 'TAMPERED_'));
+    expect(AuditLogger.verifyChain(rotDir), isFalse);
+    rot1.writeAsStringSync(origRot1);
+    expect(AuditLogger.verifyChain(rotDir), isTrue);
+
+    // Pruning the oldest segment fails from genesis, passes with startingPrevHash
+    final oldestFiles = Directory(rotDir)
+        .listSync()
+        .whereType<File>()
+        .where((f) => RegExp(r'^audit\.log\.[1-9][0-9]*$').hasMatch(f.uri.pathSegments.last))
+        .toList()
+      ..sort((a, b) => int.parse(b.uri.pathSegments.last.split('.').last)
+          .compareTo(int.parse(a.uri.pathSegments.last.split('.').last)));
+    final oldest = oldestFiles.first;
+    final lastHash = RegExp(r'HASH:([0-9a-f]{64})')
+        .allMatches(oldest.readAsStringSync())
+        .last
+        .group(1)!;
+    oldest.deleteSync();
+    expect(AuditLogger.verifyChain(rotDir), isFalse);
+    expect(AuditLogger.verifyChain(rotDir, startingPrevHash: lastHash), isTrue);
+
+    // Encrypted DB rotation works end-to-end with verifyChainWithPassphrase
+    final encRotLogger =
+        AuditLogger(dbDir, hmacKey: hmacKey, maxLogBytes: 256, maxRotatedFiles: 5);
+    for (int i = 0; i < 4; i++) {
+      encRotLogger.logSecurityEvent('admin', 'ENC_ROTATE_EVENT_$i');
+    }
+    encRotLogger.closeSync();
+    expect(File('$dbDir/audit.log.1').existsSync(), isTrue);
+    expect(AuditLogger.verifyChainWithPassphrase(dbDir, 'EncAuditPassword#1'), isTrue);
+
+    // maxRotatedFiles <= 0 disables rotation cleanly without creating audit.log.1
+    final noRotDir = '${tmpDir.path}/audit_no_rot';
+    final noRotLogger = AuditLogger(noRotDir, maxLogBytes: 128, maxRotatedFiles: 0);
+    for (int i = 0; i < 4; i++) {
+      noRotLogger.logSecurityEvent('admin', 'NO_ROT_EVENT_$i');
+    }
+    noRotLogger.closeSync();
+    expect(File('$noRotDir/audit.log').existsSync(), isTrue);
+    expect(File('$noRotDir/audit.log.1').existsSync(), isFalse);
+    expect(AuditLogger.verifyChain(noRotDir), isTrue);
   });
 
   test('DatabaseBackupManager creates consistent verified snapshot and restores cleanly', () async {
