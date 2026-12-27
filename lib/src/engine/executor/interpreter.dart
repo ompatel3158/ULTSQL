@@ -5400,6 +5400,7 @@ END;
             final ftsFile = '${db.directory}/${idx.name.toLowerCase()}.fts';
             final fts = FtsIndex(
               indexPath: ftsFile,
+              autoSave: true,
               encryptionKey: db.cache.encryptionKey,
               authKey: db.cache.authKey,
             );

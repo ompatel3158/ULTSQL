@@ -399,16 +399,27 @@ const Set<String> stopWords = {
   "yourselves",
 };
 
+final RegExp _nonWordRegex = RegExp(r'[^\p{L}\p{N}\p{M}\s]', unicode: true);
+final RegExp _wsRegex = RegExp(r'\s+');
+final Map<String, String> _stemCache = {};
+const int _maxStemCacheEntries = 16384;
+
 List<String> tokenizeAndStem(String text) {
-  final cleanText = text
-      .replaceAll(RegExp(r'[^\p{L}\p{N}\p{M}\s]', unicode: true), ' ')
-      .toLowerCase();
-  final tokens = cleanText.split(RegExp(r'\s+'));
+  final cleanText = text.replaceAll(_nonWordRegex, ' ').toLowerCase();
+  final tokens = cleanText.split(_wsRegex);
   final List<String> stemmed = [];
-  for (final t in tokens) {
+  for (int i = 0; i < tokens.length; i++) {
+    final t = tokens[i];
     if (t.isEmpty) continue;
     if (stopWords.contains(t)) continue;
-    final stemmedWord = PorterStemmer.stem(t);
+    var stemmedWord = _stemCache[t];
+    if (stemmedWord == null) {
+      stemmedWord = PorterStemmer.stem(t);
+      if (_stemCache.length >= _maxStemCacheEntries) {
+        _stemCache.clear();
+      }
+      _stemCache[t] = stemmedWord;
+    }
     if (stemmedWord.isNotEmpty) {
       stemmed.add(stemmedWord);
     }
@@ -428,15 +439,35 @@ class FtsPosting {
 
 class FtsIndex {
   final String indexPath;
+  final bool autoSave;
   final Uint8List? encryptionKey;
   final Uint8List? authKey;
   final Map<String, List<FtsPosting>> index = {};
+  final Map<String, Set<int>> _postingKeys = {};
 
   FtsIndex({
     required this.indexPath,
+    this.autoSave = false,
     this.encryptionKey,
     this.authKey,
   });
+
+  static int _packPostingKey(int pageId, int slotId) =>
+      (pageId << 16) | (slotId & 0xFFFF);
+
+  Set<int> _keysForTerm(String term, List<FtsPosting> postings) {
+    final existing = _postingKeys[term];
+    if (existing != null && existing.length == postings.length) {
+      return existing;
+    }
+    final keys = <int>{};
+    for (int i = 0; i < postings.length; i++) {
+      final p = postings[i];
+      keys.add(_packPostingKey(p.pageId, p.slotId));
+    }
+    _postingKeys[term] = keys;
+    return keys;
+  }
 
   static const List<int> _binMagic = [
     0x55, 0x4c, 0x54, 0x46, 0x54, 0x53, 0x31, 0x00, // 'ULTFTS1\0'
@@ -481,6 +512,7 @@ class FtsIndex {
       final termCount = bd.getUint32(8, Endian.little);
       int pos = 12;
       index.clear();
+      _postingKeys.clear();
       for (int i = 0; i < termCount; i++) {
         if (pos + 6 > plain.length) break;
         final tLen = bd.getUint16(pos, Endian.little);
@@ -505,6 +537,7 @@ class FtsIndex {
     }
     final data = json.decode(utf8.decode(plain)) as Map<String, dynamic>;
     index.clear();
+    _postingKeys.clear();
     data.forEach((term, postingsList) {
       index[term] =
           (postingsList as List).map((p) => FtsPosting.fromJson(p)).toList();
@@ -566,38 +599,53 @@ class FtsIndex {
   }
 
   void addDocumentSync(String text, int pageId, int slotId) {
-    final terms = tokenizeAndStem(text);
-    for (final term in terms) {
+    final uniqueTerms = tokenizeAndStem(text).toSet();
+    final key = _packPostingKey(pageId, slotId);
+    for (final term in uniqueTerms) {
       final list = index.putIfAbsent(term, () => []);
-      if (!list.any((p) => p.pageId == pageId && p.slotId == slotId)) {
+      final keys = _keysForTerm(term, list);
+      if (keys.add(key)) {
         list.add(FtsPosting(pageId, slotId));
       }
     }
-    saveSync();
+    if (autoSave) saveSync();
   }
 
   List<FtsPosting> searchSync(String query) {
-    final terms = tokenizeAndStem(query);
+    final terms = tokenizeAndStem(query).toSet();
     if (terms.isEmpty) return [];
 
-    List<FtsPosting>? results;
+    final entries = <(String, List<FtsPosting>)>[];
     for (final term in terms) {
       final postings = index[term];
       if (postings == null || postings.isEmpty) {
         return [];
       }
-      if (results == null) {
-        results = List<FtsPosting>.from(postings);
-      } else {
-        results = results
-            .where(
-              (r) => postings.any(
-                (p) => p.pageId == r.pageId && p.slotId == r.slotId,
-              ),
-            )
-            .toList();
-      }
+      entries.add((term, postings));
     }
-    return results ?? [];
+    if (entries.length == 1) {
+      return List<FtsPosting>.from(entries[0].$2);
+    }
+    // Intersect smallest (rarest) posting list against cached packed-key sets.
+    entries.sort((a, b) => a.$2.length.compareTo(b.$2.length));
+    final smallest = entries[0].$2;
+    final otherSets = <Set<int>>[
+      for (int i = 1; i < entries.length; i++)
+        _keysForTerm(entries[i].$1, entries[i].$2),
+    ];
+    final results = <FtsPosting>[];
+    for (int i = 0; i < smallest.length; i++) {
+      final p = smallest[i];
+      final key = _packPostingKey(p.pageId, p.slotId);
+      bool matchedAll = true;
+      for (int s = 0; s < otherSets.length; s++) {
+        if (!otherSets[s].contains(key)) {
+          matchedAll = false;
+          break;
+        }
+      }
+      if (matchedAll) results.add(p);
+    }
+    return results;
   }
 }

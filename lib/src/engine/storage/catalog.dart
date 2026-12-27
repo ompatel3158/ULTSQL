@@ -917,6 +917,8 @@ class Catalog {
   Uint8List? encryptionKey;
   Uint8List? authKey;
   DateTime? _lastDiskModified;
+  final Stopwatch _diskCheckWatch = Stopwatch();
+  static const int _diskCheckIntervalMs = 250;
 
   static const List<int> _catalogMagic = [0x55, 0x4C, 0x54, 0x43, 0x41, 0x54, 0x32, 0x00]; // 'ULTCAT2\0'
 
@@ -990,8 +992,16 @@ class Catalog {
     );
   }
 
-  void _reloadIfDiskModifiedSync({bool merge = false}) {
+  void _reloadIfDiskModifiedSync({bool merge = false, bool force = false}) {
     if (basePath == ':memory:' || basePath.startsWith(':memory:') || identical(0, 0.0)) return;
+    if (!force &&
+        _diskCheckWatch.isRunning &&
+        _diskCheckWatch.elapsedMilliseconds < _diskCheckIntervalMs) {
+      return;
+    }
+    _diskCheckWatch
+      ..reset()
+      ..start();
     try {
       final file = File(_catalogPath);
       if (!file.existsSync()) return;
@@ -1053,12 +1063,24 @@ class Catalog {
   }
 
   TableSchema? getTableSchema(String name) {
+    final key = name.toLowerCase();
+    final cached = _tables[key];
+    if (cached == null) {
+      _reloadIfDiskModifiedSync(force: true);
+      return _tables[key];
+    }
     _reloadIfDiskModifiedSync();
-    return _tables[name.toLowerCase()];
+    return _tables[key];
   }
+
   bool hasTable(String name) {
+    final key = name.toLowerCase();
+    if (!_tables.containsKey(key)) {
+      _reloadIfDiskModifiedSync(force: true);
+      return _tables.containsKey(key);
+    }
     _reloadIfDiskModifiedSync();
-    return _tables.containsKey(name.toLowerCase());
+    return _tables.containsKey(key);
   }
 
   void addTable(TableSchema schema, {bool saveToFile = true}) {
@@ -1238,6 +1260,9 @@ class Catalog {
       if (!file.existsSync()) return;
       loadedFromDisk = true;
       _lastDiskModified = file.lastModifiedSync();
+      _diskCheckWatch
+        ..reset()
+        ..start();
       final rawBytes = file.readAsBytesSync();
       if (rawBytes.isEmpty) return;
       Uint8List contentBytes = rawBytes;
@@ -1266,6 +1291,9 @@ class Catalog {
       if (!await file.exists()) return;
       loadedFromDisk = true;
       _lastDiskModified = await file.lastModified();
+      _diskCheckWatch
+        ..reset()
+        ..start();
       final rawBytes = await file.readAsBytes();
       if (rawBytes.isEmpty) return;
       Uint8List contentBytes = rawBytes;
@@ -1344,7 +1372,7 @@ class Catalog {
         basePath.startsWith(':memory:') ||
         identical(0, 0.0)) return;
     try {
-      _reloadIfDiskModifiedSync(merge: true);
+      _reloadIfDiskModifiedSync(merge: true, force: true);
       final file = File(_catalogPath);
       if (!file.parent.existsSync()) {
         file.parent.createSync(recursive: true);
@@ -1364,6 +1392,9 @@ class Catalog {
         file.writeAsBytesSync(bytes, flush: true);
       }
       _lastDiskModified = file.existsSync() ? file.lastModifiedSync() : null;
+      _diskCheckWatch
+        ..reset()
+        ..start();
     } catch (_) {}
   }
 

@@ -197,6 +197,8 @@ class QueryPlanner {
     return substitute(macro.bodyExpr);
   }
 
+  static final RegExp _wsCollapseRegex = RegExp(r'\s+');
+
   String _normalizeExprString(String sql, String tableName) {
     String s = sql.trim();
 
@@ -217,7 +219,7 @@ class QueryPlanner {
       s = s.substring(1, s.length - 1).trim();
     }
 
-    s = s.replaceAll(RegExp(r'\s+'), '');
+    s = s.replaceAll(_wsCollapseRegex, '');
 
     final lowerSql = s.toLowerCase();
     final lowerTable = tableName.toLowerCase();
@@ -1926,20 +1928,25 @@ class QueryPlanner {
 
     if (condition is BinaryExpr && condition.operator == '=') {
       VariableExpr? varExpr;
-      LiteralExpr? litExpr;
-      if (condition.left is VariableExpr && condition.right is LiteralExpr) {
+      Expression? valExpr;
+      if (condition.left is VariableExpr &&
+          (condition.right is LiteralExpr || condition.right is PlaceholderExpr)) {
         varExpr = condition.left as VariableExpr;
-        litExpr = condition.right as LiteralExpr;
-      } else if (condition.right is VariableExpr && condition.left is LiteralExpr) {
+        valExpr = condition.right;
+      } else if (condition.right is VariableExpr &&
+          (condition.left is LiteralExpr || condition.left is PlaceholderExpr)) {
         varExpr = condition.right as VariableExpr;
-        litExpr = condition.left as LiteralExpr;
+        valExpr = condition.left;
       }
-      if (varExpr != null && litExpr != null && litExpr.value is num) {
-        final colName = varExpr.path.last.toLowerCase();
-        final idx = catalog.getIndexForColumn(tableName, colName);
-        if (idx != null) {
-          final k = (litExpr.value as num).toDouble();
-          return IndexRange(idx, [k], [k]);
+      if (varExpr != null && valExpr != null && varExpr.path.isNotEmpty) {
+        final rawVal = _resolveValue(valExpr);
+        final k = _dbValueToDouble(rawVal);
+        if (k != null) {
+          final colName = varExpr.path.last.toLowerCase();
+          final idx = catalog.getIndexForColumn(tableName, colName);
+          if (idx != null) {
+            return IndexRange(idx, [k], [k]);
+          }
         }
       }
     }
