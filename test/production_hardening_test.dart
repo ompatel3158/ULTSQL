@@ -332,7 +332,8 @@ void main() {
     rx.clear();
 
     const cNonce = 'rOprNGfwEbeRWgbNEkqO';
-    const clientFirstBare = 'n=postgres,r=$cNonce';
+    // Use `n=*` matching real PostgreSQL SCRAM clients (node-pg / libpq / psycopg / JDBC).
+    const clientFirstBare = 'n=*,r=$cNonce';
     final cfBytes = utf8.encode('n,,$clientFirstBare');
     final mechBytes = utf8.encode('SCRAM-SHA-256\x00');
     final saslInit = BytesBuilder()
@@ -456,6 +457,8 @@ void main() {
     expect(await simpleQuery('DELETE FROM scores WHERE id = 99;'), contains('DELETE 1'));
     final errText = await simpleQuery('SELECT * FROM missing_table_xyz;');
     expect(errText, contains('C42P01'));
+    final synErr = await simpleQuery('SELEC BROKEN SYNTAX;');
+    expect(synErr, contains('C42601'));
 
     s.destroy();
     await server.stop();
@@ -674,6 +677,35 @@ void main() {
     expect(AuditLogger.verifyChainWithPassphrase(dbDir, 'EncAuditPassword#1'), isTrue);
     expect(AuditLogger.verifyChainWithPassphrase(dbDir, 'WrongPassphrase'), isFalse);
     expect(AuditLogger.verifyChain(dbDir), isFalse); // plain SHA-256 must fail on HMAC log
+
+    // Tampered PBKDF2 iterations in security.meta must throw DatabaseIntegrityException
+    final metaFile = File('$dbDir/security.meta');
+    final origMeta = metaFile.readAsStringSync();
+    final badMetaHigh = Map<String, dynamic>.from(jsonDecode(origMeta) as Map)
+      ..['iterations'] = 999999999;
+    metaFile.writeAsStringSync(jsonEncode(badMetaHigh));
+    expect(
+      () => AuditLogger.verifyChainWithPassphrase(dbDir, 'EncAuditPassword#1'),
+      throwsA(isA<DatabaseIntegrityException>()),
+    );
+    final badMetaLow = Map<String, dynamic>.from(jsonDecode(origMeta) as Map)
+      ..['iterations'] = 1000;
+    metaFile.writeAsStringSync(jsonEncode(badMetaLow));
+    expect(
+      () => AuditLogger.verifyChainWithPassphrase(dbDir, 'EncAuditPassword#1'),
+      throwsA(isA<DatabaseIntegrityException>()),
+    );
+    metaFile.writeAsStringSync(origMeta);
+
+    // Rotation preserves hash chaining across audit.log -> audit.log.1
+    final rotDir = '${tmpDir.path}/audit_rot';
+    final logger = AuditLogger(rotDir, maxLogBytes: 256, maxRotatedFiles: 3);
+    for (int i = 0; i < 6; i++) {
+      logger.logSecurityEvent('admin', 'ROTATE_EVENT_$i');
+    }
+    logger.closeSync();
+    expect(File('$rotDir/audit.log.1').existsSync(), isTrue);
+    expect(File('$rotDir/audit.log').existsSync(), isTrue);
   });
 
   test('DatabaseBackupManager creates consistent verified snapshot and restores cleanly', () async {

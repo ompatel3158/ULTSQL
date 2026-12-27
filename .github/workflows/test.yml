@@ -25,38 +25,85 @@ jobs:
       - name: Run Dart Analyzer
         run: dart analyze bin lib --no-fatal-warnings
 
-      - name: Run Unit & Integration Tests
+      - name: Run Full Functional Test Suite (76 files)
         run: >
           flutter test --concurrency=2
-          test/developer_features_test.dart
-          test/reactive_streams_test.dart
-          test/telemetry_flight_recorder_test.dart
-          test/phase_3_4_5_all_features_test.dart
-          test/universal_bindings_test.dart
-          test/production_hardening_test.dart
-          test/dcl_test.dart
-          test/encryption_test.dart
-          test/cybersecurity_tamper_test.dart
+          test/adversarial_audit_defects_test.dart
+          test/aggregate_count_test.dart
+          test/alter_table_advanced_test.dart
+          test/alter_table_test.dart
           test/audit_verification_test.dart
           test/autovacuum_test.dart
-          test/alter_table_test.dart
-          test/alter_table_advanced_test.dart
+          test/block_compression_test.dart
           test/btree_test.dart
-          test/hnsw_sql_test.dart
-          test/hnsw_prefilter_test.dart
-          test/ivf_flat_test.dart
-          test/fts_sql_test.dart
-          test/trigram_index_test.dart
-          test/pg_wire_server_test.dart
-          test/pg_wire_extended_test.dart
-          test/pg_wire_concurrent_test.dart
-          test/engine_toggles_cbo_tls_test.dart
-          test/database_locking_test.dart
-          test/raft_consensus_test.dart
+          test/columnar_storage_test.dart
+          test/complete_engine_final_test.dart
+          test/concurrency_lock_test.dart
+          test/crdt_and_fdw_test.dart
           test/crdt_sync_test.dart
+          test/cybersecurity_tamper_test.dart
+          test/data_masking_audit_test.dart
+          test/database_locking_test.dart
+          test/dcl_test.dart
+          test/developer_features_test.dart
+          test/docs_snippets_test.dart
+          test/encryption_test.dart
+          test/engine_test.dart
+          test/engine_toggles_cbo_tls_test.dart
+          test/every_device_every_way_test.dart
+          test/expression_index_test.dart
+          test/fdw_test.dart
+          test/fts_sql_test.dart
+          test/grouping_sets_test.dart
+          test/guide_compatibility_test.dart
+          test/hnsw_prefilter_test.dart
+          test/hnsw_sql_test.dart
+          test/ivf_flat_test.dart
+          test/jit_test.dart
+          test/json_mutations_test.dart
+          test/json_operators_test.dart
+          test/left_join_test.dart
+          test/multi_db_test.dart
+          test/nosql_document_test.dart
+          test/nosql_kv_test.dart
+          test/page_cache_test.dart
+          test/pg_wire_concurrent_test.dart
+          test/pg_wire_extended_test.dart
+          test/pg_wire_server_test.dart
+          test/phase_3_4_5_all_features_test.dart
+          test/procedural_savepoint_test.dart
+          test/production_hardening_test.dart
           test/public_batch_frontdoor_test.dart
+          test/raft_consensus_test.dart
+          test/reactive_streams_test.dart
+          test/recursive_cte_test.dart
+          test/rollback_test.dart
+          test/signature_innovations_test.dart
+          test/six_pillars_enterprise_test.dart
+          test/spatial_gis_test.dart
+          test/specialist_defects_verification_test.dart
           test/specialist_protocols_spatial_compression_test.dart
+          test/sqllogictest_conformance_test.dart
+          test/storage_slotted_specialist_defects_test.dart
+          test/stored_procedures_test.dart
+          test/subquery_cte_test.dart
+          test/table_partitioning_test.dart
+          test/telemetry_flight_recorder_test.dart
           test/tier_spec_test.dart
+          test/time_series_test.dart
+          test/time_travel_test.dart
+          test/toast_overflow_test.dart
+          test/trigram_index_test.dart
+          test/tvf_test.dart
+          test/union_test.dart
+          test/universal_bindings_test.dart
+          test/upsert_test.dart
+          test/user_reported_issues_test.dart
+          test/v1_0_27_features_test.dart
+          test/vector_graph_test.dart
+          test/vector_metrics_test.dart
+          test/web_compatibility_test.dart
+          test/window_functions_test.dart
 
   test-windows:
     runs-on: windows-latest
@@ -73,6 +120,16 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Run Core Hardening & Cross-Platform Tests
+        run: >
+          flutter test --concurrency=2
+          test/production_hardening_test.dart
+          test/universal_bindings_test.dart
+          test/database_locking_test.dart
+          test/audit_verification_test.dart
+          test/pg_wire_server_test.dart
+          test/cybersecurity_tamper_test.dart
+
       - name: Compile CLI executable
         run: dart compile exe bin/ultsql_cli.dart -o bin/ultsql.exe
 
@@ -86,3 +143,27 @@ jobs:
           .exit
           '@ | .\bin\ultsql.exe
 
+  test-macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Flutter & Dart
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Run Core Hardening & Cross-Platform Tests
+        run: >
+          flutter test --concurrency=2
+          test/production_hardening_test.dart
+          test/universal_bindings_test.dart
+          test/database_locking_test.dart
+          test/audit_verification_test.dart
+          test/pg_wire_server_test.dart
+          test/cybersecurity_tamper_test.dart

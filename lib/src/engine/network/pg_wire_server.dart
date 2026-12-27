@@ -514,7 +514,8 @@ class _PgConnectionHandler {
       return;
     }
     final scramUser = attrs['n'];
-    if (scramUser != null && scramUser.isNotEmpty) {
+    // Per PostgreSQL SCRAM-SHA-256, clients commonly send `n=*` (use StartupMessage user).
+    if (scramUser != null && scramUser.isNotEmpty && scramUser != '*') {
       _clientUser = _unescapeScramName(scramUser);
     }
 
@@ -1395,6 +1396,24 @@ class _PgConnectionHandler {
     }
     if (lower.contains('check constraint')) {
       return '23514'; // check_violation
+    }
+    if (lower.contains('foreign key')) {
+      return '23503'; // foreign_key_violation
+    }
+    if (lower.contains('syntax error') ||
+        lower.contains('expected ') ||
+        lower.contains('unexpected token') ||
+        lower.contains('lexer error') ||
+        lower.contains('unsupported statement')) {
+      return '42601'; // syntax_error
+    }
+    if (lower.contains('invalid input') ||
+        lower.contains('invalid integer') ||
+        lower.contains('invalid number') ||
+        lower.contains('format exception') ||
+        lower.contains('type mismatch') ||
+        lower.contains('cannot cast')) {
+      return '22P02'; // invalid_text_representation
     }
     if (lower.contains('malformed') ||
         lower.contains('invalid message length') ||
