@@ -494,10 +494,18 @@ class DbVector extends DbValue {
   DbVector normalized() {
     final n = norm;
     if (n == 0.0) return this;
-    return DbVector(value.map((v) => v / n).toList());
+    final inv = 1.0 / n;
+    final src = f32;
+    final out = Float32List(src.length);
+    for (int i = 0; i < src.length; i++) {
+      out[i] = src[i] * inv;
+    }
+    final v = DbVector.fromFloat32(out);
+    v._normCache = 1.0;
+    return v;
   }
 
-  double distanceTo(DbVector other) {
+  double distanceSqTo(DbVector other) {
     final v1 = value;
     final v2 = other.value;
     final len = v1.length;
@@ -510,20 +518,31 @@ class DbVector extends DbValue {
     final s2 = other.simd;
     final simdLen = s1.length;
 
-    var acc = Float32x4.zero();
-    for (int i = 0; i < simdLen; i++) {
-      final diff = s1[i] - s2[i];
-      acc += diff * diff;
+    var acc0 = Float32x4.zero();
+    var acc1 = Float32x4.zero();
+    int i = 0;
+    for (; i + 1 < simdLen; i += 2) {
+      final d0 = s1[i] - s2[i];
+      final d1 = s1[i + 1] - s2[i + 1];
+      acc0 += d0 * d0;
+      acc1 += d1 * d1;
     }
-    double sum = (acc.x + acc.y + acc.z + acc.w).toDouble();
+    if (i < simdLen) {
+      final diff = s1[i] - s2[i];
+      acc0 += diff * diff;
+    }
+    acc0 += acc1;
+    double sum = (acc0.x + acc0.y + acc0.z + acc0.w).toDouble();
 
     final remainderStart = simdLen * 4;
-    for (int i = remainderStart; i < len; i++) {
-      final diff = v1[i] - v2[i];
+    for (int r = remainderStart; r < len; r++) {
+      final diff = v1[r] - v2[r];
       sum += diff * diff;
     }
-    return math.sqrt(sum);
+    return sum;
   }
+
+  double distanceTo(DbVector other) => math.sqrt(distanceSqTo(other));
 
   double cosineDistanceTo(DbVector other) {
     final v1 = value;

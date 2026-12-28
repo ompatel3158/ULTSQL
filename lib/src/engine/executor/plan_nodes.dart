@@ -2660,10 +2660,12 @@ class HashJoinNode extends PlanNode {
   late final JitClosure _jitLeftKey;
   late final JitClosure _jitRightKey;
 
-  final Map<String, List<Map<String, DbValue>>> _hashTable = {};
+  final Map<Object, List<Map<String, DbValue>>> _hashTable = {};
   Map<String, DbValue>? _currentLeftRow;
   List<Map<String, DbValue>>? _currentMatches;
   int _matchIdx = 0;
+  Map<String, DbValue>? _cachedRightNullRow;
+  Map<String, DbValue>? _cachedLeftNullRow;
 
   final List<Map<String, DbValue>> _allRightRows = [];
   final Set<Map<String, DbValue>> _seenRightRows = {};
@@ -2684,7 +2686,26 @@ class HashJoinNode extends PlanNode {
     _jitRightKey = JitCompiler.compile(VariableExpr([rightJoinCol]));
   }
 
+  static Object? _joinKey(DbValue val) {
+    if (val is DbNull) return null;
+    if (val is DbInt) return val.value;
+    if (val is DbDouble) {
+      final d = val.value;
+      if (d.isFinite && d == d.truncateToDouble()) return d.toInt();
+      return d;
+    }
+    if (val is DbText) return val.value;
+    return val.toString();
+  }
+
+  DbValue _evalJoinKey(Map<String, DbValue> row, String col, JitClosure jit) {
+    final direct = row[col];
+    if (direct != null) return direct;
+    return jit(row);
+  }
+
   Map<String, DbValue> _createNullRow() {
+    if (_cachedRightNullRow != null) return _cachedRightNullRow!;
     final nullRow = <String, DbValue>{};
     if (rightSchema != null) {
       for (final colName in rightSchema!.columnNames) {
@@ -2692,7 +2713,18 @@ class HashJoinNode extends PlanNode {
         nullRow[colName] = DbNull();
       }
     }
-    return nullRow;
+    return _cachedRightNullRow = nullRow;
+  }
+
+  Map<String, DbValue> _createLeftNullRow() {
+    if (_cachedLeftNullRow != null) return _cachedLeftNullRow!;
+    final leftNullRow = <String, DbValue>{};
+    if (leftColumns != null) {
+      for (final col in leftColumns!) {
+        leftNullRow[col] = DbNull();
+      }
+    }
+    return _cachedLeftNullRow = leftNullRow;
   }
 
   @override
@@ -2706,16 +2738,20 @@ class HashJoinNode extends PlanNode {
     _currentMatches = null;
     _matchIdx = 0;
     _unmatchedRightIterator = null;
+    _cachedRightNullRow = null;
+    _cachedLeftNullRow = null;
 
     // Load right relation and build hash table in memory synchronously
     while (true) {
       final rightRow = right.next();
       if (rightRow == null) break;
 
-      final keyVal = _jitRightKey(rightRow);
-      final key = keyVal.toString();
       final rightRowCopy = Map<String, DbValue>.of(rightRow);
-      _hashTable.putIfAbsent(key, () => []).add(rightRowCopy);
+      final keyVal = _evalJoinKey(rightRowCopy, rightJoinCol, _jitRightKey);
+      final key = _joinKey(keyVal);
+      if (key != null) {
+        _hashTable.putIfAbsent(key, () => []).add(rightRowCopy);
+      }
       if (isRightJoin || isFullJoin) {
         _allRightRows.add(rightRowCopy);
       }
@@ -2729,13 +2765,7 @@ class HashJoinNode extends PlanNode {
       if (_unmatchedRightIterator != null) {
         if (_unmatchedRightIterator!.moveNext()) {
           final rightRow = _unmatchedRightIterator!.current;
-          final leftNullRow = <String, DbValue>{};
-          if (leftColumns != null) {
-            for (final col in leftColumns!) {
-              leftNullRow[col] = DbNull();
-            }
-          }
-          return Map<String, DbValue>.from(leftNullRow)..addAll(rightRow);
+          return Map<String, DbValue>.of(_createLeftNullRow())..addAll(rightRow);
         } else {
           return null; // All done!
         }
@@ -2747,9 +2777,7 @@ class HashJoinNode extends PlanNode {
         if (isRightJoin || isFullJoin) {
           _seenRightRows.add(rightRow);
         }
-        final mergedRow = Map<String, DbValue>.from(_currentLeftRow!)
-          ..addAll(rightRow);
-        return mergedRow;
+        return Map<String, DbValue>.of(_currentLeftRow!)..addAll(rightRow);
       }
 
       // 3. Read next left row
@@ -2767,19 +2795,18 @@ class HashJoinNode extends PlanNode {
         return null;
       }
 
-      final keyVal = _jitLeftKey(_currentLeftRow!);
-      final key = keyVal.toString();
+      final keyVal = _evalJoinKey(_currentLeftRow!, leftJoinCol, _jitLeftKey);
+      final key = _joinKey(keyVal);
+      final matches = key != null ? _hashTable[key] : null;
 
-      if (_hashTable.containsKey(key)) {
-        _currentMatches = _hashTable[key];
+      if (matches != null) {
+        _currentMatches = matches;
         _matchIdx = 0;
       } else {
         _currentMatches = null;
         if (isLeftJoin || isFullJoin) {
-          final nullRow = _createNullRow();
-          final mergedRow = Map<String, DbValue>.from(_currentLeftRow!)
-            ..addAll(nullRow);
-          return mergedRow;
+          return Map<String, DbValue>.of(_currentLeftRow!)
+            ..addAll(_createNullRow());
         }
       }
     }

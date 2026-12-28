@@ -404,7 +404,7 @@ final RegExp _wsRegex = RegExp(r'\s+');
 final Map<String, String> _stemCache = {};
 const int _maxStemCacheEntries = 16384;
 
-List<String> tokenizeAndStem(String text) {
+List<String> _tokenizeAndStemUnicode(String text) {
   final cleanText = text.replaceAll(_nonWordRegex, ' ').toLowerCase();
   final tokens = cleanText.split(_wsRegex);
   final List<String> stemmed = [];
@@ -422,6 +422,53 @@ List<String> tokenizeAndStem(String text) {
     }
     if (stemmedWord.isNotEmpty) {
       stemmed.add(stemmedWord);
+    }
+  }
+  return stemmed;
+}
+
+List<String> tokenizeAndStem(String text) {
+  final len = text.length;
+  final List<String> stemmed = [];
+  int start = -1;
+  bool hasUpper = false;
+  for (int i = 0; i <= len; i++) {
+    if (i < len) {
+      final c = text.codeUnitAt(i);
+      if (c > 127) {
+        return _tokenizeAndStemUnicode(text);
+      }
+      final isLower = c >= 97 && c <= 122;
+      final isUpper = c >= 65 && c <= 90;
+      final isDigit = c >= 48 && c <= 57;
+      if (isLower || isUpper || isDigit) {
+        if (start == -1) {
+          start = i;
+          hasUpper = isUpper;
+        } else if (isUpper) {
+          hasUpper = true;
+        }
+        continue;
+      }
+    }
+    if (start != -1) {
+      final raw = text.substring(start, i);
+      final t = hasUpper ? raw.toLowerCase() : raw;
+      start = -1;
+      hasUpper = false;
+      if (!stopWords.contains(t)) {
+        var stemmedWord = _stemCache[t];
+        if (stemmedWord == null) {
+          stemmedWord = PorterStemmer.stem(t);
+          if (_stemCache.length >= _maxStemCacheEntries) {
+            _stemCache.clear();
+          }
+          _stemCache[t] = stemmedWord;
+        }
+        if (stemmedWord.isNotEmpty) {
+          stemmed.add(stemmedWord);
+        }
+      }
     }
   }
   return stemmed;
@@ -482,25 +529,36 @@ class FtsIndex {
   }
 
   Uint8List _encodeBinary() {
-    final bb = BytesBuilder(copy: false)..add(_binMagic);
-    final hdr = ByteData(4)..setUint32(0, index.length, Endian.little);
-    bb.add(hdr.buffer.asUint8List());
+    final encodedTerms = <List<int>>[];
+    final postingLists = <List<FtsPosting>>[];
+    int totalBytes = 12; // 8 magic + 4 termCount
     index.forEach((term, postings) {
       final tBytes = utf8.encode(term);
-      final meta = ByteData(6)
-        ..setUint16(0, tBytes.length, Endian.little)
-        ..setUint32(2, postings.length, Endian.little);
-      bb.add(meta.buffer.asUint8List());
-      bb.add(tBytes);
-      final pBuf = Uint8List(postings.length * 6);
-      final pBd = ByteData.sublistView(pBuf);
-      for (int i = 0; i < postings.length; i++) {
-        pBd.setUint32(i * 6, postings[i].pageId, Endian.little);
-        pBd.setUint16(i * 6 + 4, postings[i].slotId, Endian.little);
-      }
-      bb.add(pBuf);
+      encodedTerms.add(tBytes);
+      postingLists.add(postings);
+      totalBytes += 6 + tBytes.length + postings.length * 6;
     });
-    return bb.takeBytes();
+    final out = Uint8List(totalBytes);
+    out.setRange(0, 8, _binMagic);
+    final bd = ByteData.sublistView(out);
+    bd.setUint32(8, encodedTerms.length, Endian.little);
+    int pos = 12;
+    for (int t = 0; t < encodedTerms.length; t++) {
+      final tBytes = encodedTerms[t];
+      final postings = postingLists[t];
+      bd.setUint16(pos, tBytes.length, Endian.little);
+      bd.setUint32(pos + 2, postings.length, Endian.little);
+      pos += 6;
+      out.setRange(pos, pos + tBytes.length, tBytes);
+      pos += tBytes.length;
+      for (int i = 0; i < postings.length; i++) {
+        final p = postings[i];
+        bd.setUint32(pos, p.pageId, Endian.little);
+        bd.setUint16(pos + 4, p.slotId, Endian.little);
+        pos += 6;
+      }
+    }
+    return out;
   }
 
   void _decodePayload(Uint8List plain) {

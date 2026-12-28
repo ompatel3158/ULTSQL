@@ -52,7 +52,14 @@ class HnswIndex {
   final int efSearch;
   final double mL;
   bool autoSave;
-  String metric;
+  String _metric;
+  int _metricCode;
+
+  String get metric => _metric;
+  set metric(String value) {
+    _metric = value;
+    _metricCode = _metricToCode(value);
+  }
 
   final List<HnswNode> nodes = [];
   final Set<int> deletedIds = {};
@@ -61,6 +68,8 @@ class HnswIndex {
   final Uint8List? encryptionKey;
   final Uint8List? authKey;
   final Random _random = Random(42); // Seeded for deterministic testing
+  Uint32List _visitedEpoch = Uint32List(0);
+  int _epoch = 0;
 
   static const int maxNodes = 10000000;
   static const int maxDim = 16384;
@@ -74,10 +83,29 @@ class HnswIndex {
     this.efConstruction = 64,
     this.efSearch = 32,
     this.autoSave = false,
-    this.metric = 'euclidean',
+    String metric = 'euclidean',
     this.encryptionKey,
     this.authKey,
-  }) : mL = 1.0 / log(16); // M is 16
+  }) : _metric = metric,
+       _metricCode = _metricToCode(metric),
+       mL = 1.0 / log(M <= 1 ? 2 : M);
+
+  int _nextEpoch(int nodeCount) {
+    if (_visitedEpoch.length < nodeCount) {
+      int cap = _visitedEpoch.isEmpty ? 256 : _visitedEpoch.length;
+      while (cap < nodeCount) {
+        cap <<= 1;
+      }
+      _visitedEpoch = Uint32List(cap);
+      _epoch = 0;
+    }
+    _epoch++;
+    if (_epoch == 0xFFFFFFFF) {
+      _visitedEpoch.fillRange(0, _visitedEpoch.length, 0);
+      _epoch = 1;
+    }
+    return _epoch;
+  }
 
   static const List<int> _binMagic = [
     0x55, 0x4c, 0x54, 0x48, 0x4e, 0x53, 0x57, 0x31, // 'ULTHNSW1'
@@ -159,10 +187,17 @@ class HnswIndex {
       pos += 4;
       bd.setUint16(pos, n.slotId, Endian.little);
       pos += 2;
-      final vec = n.vector.value;
-      for (int d = 0; d < dim; d++) {
-        bd.setFloat32(pos, d < vec.length ? vec[d] : 0.0, Endian.little);
-        pos += 4;
+      final vec = n.vector.f32;
+      if (dim > 0) {
+        if (Endian.host == Endian.little && vec.length == dim) {
+          out.setRange(pos, pos + dim * 4, vec.buffer.asUint8List(vec.offsetInBytes, dim * 4));
+          pos += dim * 4;
+        } else {
+          for (int d = 0; d < dim; d++) {
+            bd.setFloat32(pos, d < vec.length ? vec[d] : 0.0, Endian.little);
+            pos += 4;
+          }
+        }
       }
       bd.setUint16(pos, n.neighbors.length, Endian.little);
       pos += 2;
@@ -226,11 +261,18 @@ class HnswIndex {
         pos += 4;
         final slotId = bd.getUint16(pos, Endian.little);
         pos += 2;
-        final vec = List<double>.generate(dim, (_) {
-          final v = bd.getFloat32(pos, Endian.little);
-          pos += 4;
-          return v;
-        }, growable: false);
+        final vec = Float32List(dim);
+        if (dim > 0) {
+          if (Endian.host == Endian.little) {
+            vec.buffer.asUint8List().setRange(0, dim * 4, plain, pos);
+            pos += dim * 4;
+          } else {
+            for (int d = 0; d < dim; d++) {
+              vec[d] = bd.getFloat32(pos, Endian.little);
+              pos += 4;
+            }
+          }
+        }
         final lvlCount = bd.getUint16(pos, Endian.little);
         pos += 2;
         if (lvlCount > maxLevels) {
@@ -257,7 +299,7 @@ class HnswIndex {
         nodes.add(
           HnswNode(
             id: id,
-            vector: DbVector(vec),
+            vector: DbVector.fromFloat32(vec),
             pageId: pageId,
             slotId: slotId,
             neighbors: neighbors,
@@ -349,15 +391,66 @@ class HnswIndex {
     }
   }
 
+  static double _distSqSimd(Float32x4List a, Float32x4List b) {
+    final n = a.length;
+    var acc0 = Float32x4.zero();
+    var acc1 = Float32x4.zero();
+    int i = 0;
+    for (; i + 1 < n; i += 2) {
+      final d0 = a[i] - b[i];
+      final d1 = a[i + 1] - b[i + 1];
+      acc0 += d0 * d0;
+      acc1 += d1 * d1;
+    }
+    if (i < n) {
+      final d = a[i] - b[i];
+      acc0 += d * d;
+    }
+    acc0 += acc1;
+    return acc0.x + acc0.y + acc0.z + acc0.w;
+  }
+
+  static double _dotSimd(Float32x4List a, Float32x4List b) {
+    final n = a.length;
+    var acc0 = Float32x4.zero();
+    var acc1 = Float32x4.zero();
+    int i = 0;
+    for (; i + 1 < n; i += 2) {
+      acc0 += a[i] * b[i];
+      acc1 += a[i + 1] * b[i + 1];
+    }
+    if (i < n) {
+      acc0 += a[i] * b[i];
+    }
+    acc0 += acc1;
+    return acc0.x + acc0.y + acc0.z + acc0.w;
+  }
+
+  /// Fast squared distance for euclidean, (1 - dot) for pre-normalized cosine,
+  /// and -dot for dot product; avoids sqrt and redundant bounds checks.
   double _calculateDistance(DbVector a, DbVector b) {
-    switch (metric.toLowerCase()) {
-      case 'cosine':
-        return a.cosineDistanceTo(b);
-      case 'dot':
+    final v1 = a.value;
+    if ((v1.length & 3) == 0) {
+      final s1 = a.simd;
+      final s2 = b.simd;
+      switch (_metricCode) {
+        case 1:
+          final c = 1.0 - _dotSimd(s1, s2);
+          return c < 0.0 ? 0.0 : c;
+        case 2:
+          return -_dotSimd(s1, s2);
+        default:
+          return _distSqSimd(s1, s2);
+      }
+    }
+    switch (_metricCode) {
+      case 1:
+        final c = 1.0 - a.dotProductTo(b);
+        return c < 0.0 ? 0.0 : c;
+      case 2:
         return -a.dotProductTo(b);
-      case 'euclidean':
       default:
-        return a.distanceTo(b);
+        return a.distanceSqTo(b);
     }
   }
 
@@ -372,7 +465,11 @@ class HnswIndex {
         'Vector dimension mismatch: expected ${nodes.first.vector.value.length}, got ${vector.value.length}',
       );
     }
-    final effectiveVector = (metric.toLowerCase() == 'cosine') ? vector.normalized() : vector;
+    final effectiveVector = _metricCode == 1
+        ? vector.normalized()
+        : (vector.value is Float32List
+            ? vector
+            : DbVector.fromFloat32(Float32List.fromList(vector.value)));
     final newNodeId = nodes.length;
     final int level = _getRandomLevel();
 
@@ -408,16 +505,33 @@ class HnswIndex {
     List<int> enterNodes = [currEnterNode];
 
     for (int l = startLevel; l >= 0; l--) {
+      final maxM = l == 0 ? M0 : M;
       final candidates = _searchLayer(effectiveVector, enterNodes, efConstruction, l);
-      final selectedNeighbors = _selectNeighbors(
+      final selectedNeighbors = _selectNeighborsSimple(
         effectiveVector,
         candidates,
-        l == 0 ? M0 : M,
+        maxM,
       );
-      for (final neighborId in selectedNeighbors) {
+      final newNbList = newNode.neighbors[l];
+      for (int i = 0; i < selectedNeighbors.length; i++) {
+        final neighborId = selectedNeighbors[i];
         final neighborNode = nodes[neighborId];
-        newNode.neighbors[l].add(neighborId);
-        neighborNode.neighbors[l].add(newNodeId);
+        newNbList.add(neighborId);
+        while (neighborNode.neighbors.length <= l) {
+          neighborNode.neighbors.add(<int>[]);
+        }
+        final nbList = neighborNode.neighbors[l];
+        nbList.add(newNodeId);
+        // Lazy bounded pruning keeps hubs from growing unboundedly while
+        // preserving long-range recall on high-dimensional graphs.
+        final hardCap = maxM << 2;
+        if (nbList.length > hardCap) {
+          neighborNode.neighbors[l] = _selectNeighborsSimple(
+            neighborNode.vector,
+            nbList,
+            maxM << 1,
+          );
+        }
       }
       enterNodes = candidates;
     }
@@ -447,7 +561,9 @@ class HnswIndex {
       changed = false;
       final node = nodes[currNodeId];
       if (level < node.neighbors.length) {
-        for (final neighborId in node.neighbors[level]) {
+        final nbList = node.neighbors[level];
+        for (int i = 0; i < nbList.length; i++) {
+          final neighborId = nbList[i];
           final dist = _calculateDistance(nodes[neighborId].vector, query);
           if (dist < currDist) {
             currDist = dist;
@@ -467,53 +583,52 @@ class HnswIndex {
     int level, {
     bool Function(int pageId, int slotId)? filter,
   }) {
-    final visited = <int>{...enterNodes};
-    // Min-heap of unexplored candidates (closest at index 0)
-    final candidates = <_HnswDistance>[];
-    // Max-heap of best filtered results (furthest at index 0, bounded to ef)
-    final results = <_HnswDistance>[];
+    final epoch = _nextEpoch(nodes.length);
+    final visited = _visitedEpoch;
+    final candidates = _IntDistHeap(isMax: false, initialCap: ef < 32 ? 32 : ef);
+    final results = _IntDistHeap(isMax: true, initialCap: ef + 2);
 
-    for (final id in enterNodes) {
-      final entry = _HnswDistance(
-        id,
-        _calculateDistance(nodes[id].vector, query),
-      );
-      _heapPushMin(candidates, entry);
+    for (int i = 0; i < enterNodes.length; i++) {
+      final id = enterNodes[i];
+      if (visited[id] == epoch) continue;
+      visited[id] = epoch;
       final node = nodes[id];
+      final dist = _calculateDistance(node.vector, query);
+      candidates.push(id, dist);
       if (filter == null || filter(node.pageId, node.slotId)) {
-        _heapPushMax(results, entry);
+        results.push(id, dist);
         if (results.length > ef) {
-          _heapPopMax(results);
+          results.pop();
         }
       }
     }
 
-    while (candidates.isNotEmpty) {
-      final curr = _heapPopMin(candidates);
+    while (candidates.length > 0) {
+      final currId = candidates.peekId();
+      final currDist = candidates.peekDist();
+      candidates.pop();
 
-      if (results.length >= ef && curr.distance > results[0].distance) {
+      if (results.length >= ef && currDist > results.peekDist()) {
         break;
       }
 
-      final node = nodes[curr.id];
+      final node = nodes[currId];
       if (level < node.neighbors.length) {
-        for (final neighborId in node.neighbors[level]) {
-          if (visited.add(neighborId)) {
-            final dist = _calculateDistance(nodes[neighborId].vector, query);
+        final nbList = node.neighbors[level];
+        for (int i = 0; i < nbList.length; i++) {
+          final neighborId = nbList[i];
+          if (visited[neighborId] == epoch) continue;
+          visited[neighborId] = epoch;
+          final neighborNode = nodes[neighborId];
+          final dist = _calculateDistance(neighborNode.vector, query);
 
-            if (results.isEmpty ||
-                dist < results[0].distance ||
-                results.length < ef) {
-              final newDist = _HnswDistance(neighborId, dist);
-              _heapPushMin(candidates, newDist);
-
-              final neighborNode = nodes[neighborId];
-              if (filter == null ||
-                  filter(neighborNode.pageId, neighborNode.slotId)) {
-                _heapPushMax(results, newDist);
-                if (results.length > ef) {
-                  _heapPopMax(results);
-                }
+          if (results.length < ef || dist < results.peekDist()) {
+            candidates.push(neighborId, dist);
+            if (filter == null ||
+                filter(neighborNode.pageId, neighborNode.slotId)) {
+              results.push(neighborId, dist);
+              if (results.length > ef) {
+                results.pop();
               }
             }
           }
@@ -521,92 +636,33 @@ class HnswIndex {
       }
     }
 
-    results.sort((a, b) => a.distance.compareTo(b.distance));
-    return results.map((r) => r.id).toList();
-  }
-
-  static void _heapPushMin(List<_HnswDistance> heap, _HnswDistance item) {
-    heap.add(item);
-    int i = heap.length - 1;
-    while (i > 0) {
-      final p = (i - 1) >> 1;
-      if (heap[p].distance <= heap[i].distance) break;
-      final tmp = heap[p];
-      heap[p] = heap[i];
-      heap[i] = tmp;
-      i = p;
+    final count = results.length;
+    final out = List<int>.filled(count, 0);
+    for (int i = count - 1; i >= 0; i--) {
+      out[i] = results.peekId();
+      results.pop();
     }
+    return out;
   }
 
-  static _HnswDistance _heapPopMin(List<_HnswDistance> heap) {
-    final top = heap[0];
-    final last = heap.removeLast();
-    if (heap.isNotEmpty) {
-      heap[0] = last;
-      int i = 0;
-      final n = heap.length;
-      while (true) {
-        final l = (i << 1) + 1;
-        final r = l + 1;
-        int smallest = i;
-        if (l < n && heap[l].distance < heap[smallest].distance) smallest = l;
-        if (r < n && heap[r].distance < heap[smallest].distance) smallest = r;
-        if (smallest == i) break;
-        final tmp = heap[i];
-        heap[i] = heap[smallest];
-        heap[smallest] = tmp;
-        i = smallest;
-      }
-    }
-    return top;
-  }
+  List<int> _selectNeighborsSimple(
+    DbVector target,
+    List<int> candidates,
+    int maxM,
+  ) {
+    final len = candidates.length;
+    if (len <= maxM) return List<int>.from(candidates);
 
-  static void _heapPushMax(List<_HnswDistance> heap, _HnswDistance item) {
-    heap.add(item);
-    int i = heap.length - 1;
-    while (i > 0) {
-      final p = (i - 1) >> 1;
-      if (heap[p].distance >= heap[i].distance) break;
-      final tmp = heap[p];
-      heap[p] = heap[i];
-      heap[i] = tmp;
-      i = p;
-    }
-  }
-
-  static _HnswDistance _heapPopMax(List<_HnswDistance> heap) {
-    final top = heap[0];
-    final last = heap.removeLast();
-    if (heap.isNotEmpty) {
-      heap[0] = last;
-      int i = 0;
-      final n = heap.length;
-      while (true) {
-        final l = (i << 1) + 1;
-        final r = l + 1;
-        int largest = i;
-        if (l < n && heap[l].distance > heap[largest].distance) largest = l;
-        if (r < n && heap[r].distance > heap[largest].distance) largest = r;
-        if (largest == i) break;
-        final tmp = heap[i];
-        heap[i] = heap[largest];
-        heap[largest] = tmp;
-        i = largest;
-      }
-    }
-    return top;
-  }
-
-  List<int> _selectNeighbors(DbVector query, List<int> candidates, int count) {
-    if (candidates.length <= count) return candidates;
-    final list = candidates
-        .map(
-          (id) =>
-              _HnswDistance(id, _calculateDistance(nodes[id].vector, query)),
-        )
-        .toList();
-    list.sort((a, b) => a.distance.compareTo(b.distance));
-    return list.take(count).map((x) => x.id).toList();
+    final scored = List<_HnswDistance>.generate(
+      len,
+      (i) {
+        final id = candidates[i];
+        return _HnswDistance(id, _calculateDistance(nodes[id].vector, target));
+      },
+      growable: false,
+    );
+    scored.sort((a, b) => a.distance.compareTo(b.distance));
+    return List<int>.generate(maxM, (i) => scored[i].id);
   }
 
   /// Marks all nodes referencing ([pageId], [slotId]) as tombstoned.
@@ -662,7 +718,11 @@ class HnswIndex {
         'Vector dimension mismatch: expected ${nodes.first.vector.value.length}, got ${query.value.length}',
       );
     }
-    final effectiveQuery = (metric.toLowerCase() == 'cosine') ? query.normalized() : query;
+    final effectiveQuery = _metricCode == 1
+        ? query.normalized()
+        : (query.value is Float32List
+            ? query
+            : DbVector.fromFloat32(Float32List.fromList(query.value)));
 
     int currEnterNode = enterNodeId!;
     int currEnterLevel = enterLevel;
@@ -671,17 +731,24 @@ class HnswIndex {
       currEnterNode = _searchLayerGreedy(effectiveQuery, currEnterNode, l);
     }
 
-    final liveFilter = deletedIds.isEmpty
-        ? filter
-        : (int pageId, int slotId) {
-            if (deletedIds.any((id) =>
-                id < nodes.length &&
-                nodes[id].pageId == pageId &&
-                nodes[id].slotId == slotId)) {
-              return false;
-            }
-            return filter == null || filter(pageId, slotId);
-          };
+    bool Function(int pageId, int slotId)? liveFilter;
+    if (deletedIds.isEmpty) {
+      liveFilter = filter;
+    } else {
+      final deletedKeys = <int>{};
+      for (final id in deletedIds) {
+        if (id < nodes.length) {
+          final n = nodes[id];
+          deletedKeys.add((n.pageId << 16) | (n.slotId & 0xFFFF));
+        }
+      }
+      liveFilter = (int pageId, int slotId) {
+        if (deletedKeys.contains((pageId << 16) | (slotId & 0xFFFF))) {
+          return false;
+        }
+        return filter == null || filter(pageId, slotId);
+      };
+    }
 
     final candidates = _searchLayer(
       effectiveQuery,
@@ -691,16 +758,88 @@ class HnswIndex {
       filter: liveFilter,
     );
 
-    final results = candidates
-        .where((id) => !deletedIds.contains(id))
-        .map(
-          (id) =>
-              _HnswDistance(id, _calculateDistance(nodes[id].vector, query)),
-        )
-        .toList();
-    results.sort((a, b) => a.distance.compareTo(b.distance));
+    final out = <HnswNode>[];
+    for (int i = 0; i < candidates.length && out.length < k; i++) {
+      final id = candidates[i];
+      if (!deletedIds.contains(id)) {
+        out.add(nodes[id]);
+      }
+    }
+    return out;
+  }
+}
 
-    return results.take(k).map((r) => nodes[r.id]).toList();
+class _IntDistHeap {
+  final bool isMax;
+  Int32List _ids;
+  Float64List _dists;
+  int length = 0;
+
+  _IntDistHeap({required this.isMax, int initialCap = 32})
+    : _ids = Int32List(initialCap),
+      _dists = Float64List(initialCap);
+
+  int peekId() => _ids[0];
+  double peekDist() => _dists[0];
+
+  void _grow() {
+    final nextCap = _ids.length << 1;
+    final nextIds = Int32List(nextCap)..setRange(0, length, _ids);
+    final nextDists = Float64List(nextCap)..setRange(0, length, _dists);
+    _ids = nextIds;
+    _dists = nextDists;
+  }
+
+  void push(int id, double dist) {
+    if (length == _ids.length) _grow();
+    int i = length++;
+    _ids[i] = id;
+    _dists[i] = dist;
+    while (i > 0) {
+      final p = (i - 1) >> 1;
+      final pd = _dists[p];
+      if (isMax ? pd >= dist : pd <= dist) break;
+      _ids[i] = _ids[p];
+      _dists[i] = pd;
+      _ids[p] = id;
+      _dists[p] = dist;
+      i = p;
+    }
+  }
+
+  void pop() {
+    final last = --length;
+    if (last <= 0) return;
+    final lid = _ids[last];
+    final ldist = _dists[last];
+    _ids[0] = lid;
+    _dists[0] = ldist;
+    int i = 0;
+    while (true) {
+      final l = (i << 1) + 1;
+      if (l >= last) break;
+      final r = l + 1;
+      int best = i;
+      double bestDist = ldist;
+      final ld = _dists[l];
+      if (isMax ? ld > bestDist : ld < bestDist) {
+        best = l;
+        bestDist = ld;
+      }
+      if (r < last) {
+        final rd = _dists[r];
+        if (isMax ? rd > bestDist : rd < bestDist) {
+          best = r;
+          bestDist = rd;
+        }
+      }
+      if (best == i) break;
+      _ids[i] = _ids[best];
+      _dists[i] = bestDist;
+      _ids[best] = lid;
+      _dists[best] = ldist;
+      i = best;
+    }
   }
 }
 

@@ -326,126 +326,153 @@ class Aes256 {
     _expandedKey.fillRange(0, _expandedKey.length, 0);
   }
 
+  static final Uint32List _te0 = _buildTe(0);
+  static final Uint32List _te1 = _buildTe(1);
+  static final Uint32List _te2 = _buildTe(2);
+  static final Uint32List _te3 = _buildTe(3);
+
+  static Uint32List _buildTe(int idx) {
+    final table = Uint32List(256);
+    for (int i = 0; i < 256; i++) {
+      final s = sBox[i];
+      final s2 = _mul2(s);
+      final s3 = s2 ^ s;
+      switch (idx) {
+        case 0:
+          table[i] = (s2 << 24) | (s << 16) | (s << 8) | s3;
+          break;
+        case 1:
+          table[i] = (s3 << 24) | (s2 << 16) | (s << 8) | s;
+          break;
+        case 2:
+          table[i] = (s << 24) | (s3 << 16) | (s2 << 8) | s;
+          break;
+        default:
+          table[i] = (s << 24) | (s << 16) | (s3 << 8) | s2;
+          break;
+      }
+    }
+    return table;
+  }
+
+  /// Encrypts four big-endian 32-bit state words directly into [dest].
+  void encryptWords(int w0, int w1, int w2, int w3, Uint8List dest, int destOff) {
+    final rk = _expandedKey;
+    final te0 = _te0;
+    final te1 = _te1;
+    final te2 = _te2;
+    final te3 = _te3;
+    final sb = sBox;
+
+    int s0 = w0 ^ rk[0];
+    int s1 = w1 ^ rk[1];
+    int s2 = w2 ^ rk[2];
+    int s3 = w3 ^ rk[3];
+
+    for (int r = 1; r < 14; r++) {
+      final k = r * 4;
+      final t0 =
+          te0[(s0 >> 24) & 0xFF] ^
+          te1[(s1 >> 16) & 0xFF] ^
+          te2[(s2 >> 8) & 0xFF] ^
+          te3[s3 & 0xFF] ^
+          rk[k];
+      final t1 =
+          te0[(s1 >> 24) & 0xFF] ^
+          te1[(s2 >> 16) & 0xFF] ^
+          te2[(s3 >> 8) & 0xFF] ^
+          te3[s0 & 0xFF] ^
+          rk[k + 1];
+      final t2 =
+          te0[(s2 >> 24) & 0xFF] ^
+          te1[(s3 >> 16) & 0xFF] ^
+          te2[(s0 >> 8) & 0xFF] ^
+          te3[s1 & 0xFF] ^
+          rk[k + 2];
+      final t3 =
+          te0[(s3 >> 24) & 0xFF] ^
+          te1[(s0 >> 16) & 0xFF] ^
+          te2[(s1 >> 8) & 0xFF] ^
+          te3[s2 & 0xFF] ^
+          rk[k + 3];
+      s0 = t0;
+      s1 = t1;
+      s2 = t2;
+      s3 = t3;
+    }
+
+    final o0 =
+        ((sb[(s0 >> 24) & 0xFF] << 24) |
+            (sb[(s1 >> 16) & 0xFF] << 16) |
+            (sb[(s2 >> 8) & 0xFF] << 8) |
+            sb[s3 & 0xFF]) ^
+        rk[56];
+    final o1 =
+        ((sb[(s1 >> 24) & 0xFF] << 24) |
+            (sb[(s2 >> 16) & 0xFF] << 16) |
+            (sb[(s3 >> 8) & 0xFF] << 8) |
+            sb[s0 & 0xFF]) ^
+        rk[57];
+    final o2 =
+        ((sb[(s2 >> 24) & 0xFF] << 24) |
+            (sb[(s3 >> 16) & 0xFF] << 16) |
+            (sb[(s0 >> 8) & 0xFF] << 8) |
+            sb[s1 & 0xFF]) ^
+        rk[58];
+    final o3 =
+        ((sb[(s3 >> 24) & 0xFF] << 24) |
+            (sb[(s0 >> 16) & 0xFF] << 16) |
+            (sb[(s1 >> 8) & 0xFF] << 8) |
+            sb[s2 & 0xFF]) ^
+        rk[59];
+
+    dest[destOff] = (o0 >> 24) & 0xFF;
+    dest[destOff + 1] = (o0 >> 16) & 0xFF;
+    dest[destOff + 2] = (o0 >> 8) & 0xFF;
+    dest[destOff + 3] = o0 & 0xFF;
+
+    dest[destOff + 4] = (o1 >> 24) & 0xFF;
+    dest[destOff + 5] = (o1 >> 16) & 0xFF;
+    dest[destOff + 6] = (o1 >> 8) & 0xFF;
+    dest[destOff + 7] = o1 & 0xFF;
+
+    dest[destOff + 8] = (o2 >> 24) & 0xFF;
+    dest[destOff + 9] = (o2 >> 16) & 0xFF;
+    dest[destOff + 10] = (o2 >> 8) & 0xFF;
+    dest[destOff + 11] = o2 & 0xFF;
+
+    dest[destOff + 12] = (o3 >> 24) & 0xFF;
+    dest[destOff + 13] = (o3 >> 16) & 0xFF;
+    dest[destOff + 14] = (o3 >> 8) & 0xFF;
+    dest[destOff + 15] = o3 & 0xFF;
+  }
+
   void encryptBlock(Uint8List src, int srcOff, Uint8List dest, int destOff) {
-    int s0 =
+    final w0 =
         (src[srcOff] << 24) |
         (src[srcOff + 1] << 16) |
         (src[srcOff + 2] << 8) |
         src[srcOff + 3];
-    int s1 =
+    final w1 =
         (src[srcOff + 4] << 24) |
         (src[srcOff + 5] << 16) |
         (src[srcOff + 6] << 8) |
         src[srcOff + 7];
-    int s2 =
+    final w2 =
         (src[srcOff + 8] << 24) |
         (src[srcOff + 9] << 16) |
         (src[srcOff + 10] << 8) |
         src[srcOff + 11];
-    int s3 =
+    final w3 =
         (src[srcOff + 12] << 24) |
         (src[srcOff + 13] << 16) |
         (src[srcOff + 14] << 8) |
         src[srcOff + 15];
-
-    s0 ^= _expandedKey[0];
-    s1 ^= _expandedKey[1];
-    s2 ^= _expandedKey[2];
-    s3 ^= _expandedKey[3];
-
-    for (int r = 1; r < 14; r++) {
-      final k = r * 4;
-
-      final t0 =
-          (sBox[(s0 >> 24) & 0xFF] << 24) |
-          (sBox[(s1 >> 16) & 0xFF] << 16) |
-          (sBox[(s2 >> 8) & 0xFF] << 8) |
-          sBox[s3 & 0xFF];
-      final t1 =
-          (sBox[(s1 >> 24) & 0xFF] << 24) |
-          (sBox[(s2 >> 16) & 0xFF] << 16) |
-          (sBox[(s3 >> 8) & 0xFF] << 8) |
-          sBox[s0 & 0xFF];
-      final t2 =
-          (sBox[(s2 >> 24) & 0xFF] << 24) |
-          (sBox[(s3 >> 16) & 0xFF] << 16) |
-          (sBox[(s0 >> 8) & 0xFF] << 8) |
-          sBox[s1 & 0xFF];
-      final t3 =
-          (sBox[(s3 >> 24) & 0xFF] << 24) |
-          (sBox[(s0 >> 16) & 0xFF] << 16) |
-          (sBox[(s1 >> 8) & 0xFF] << 8) |
-          sBox[s2 & 0xFF];
-
-      s0 = _mix(t0) ^ _expandedKey[k];
-      s1 = _mix(t1) ^ _expandedKey[k + 1];
-      s2 = _mix(t2) ^ _expandedKey[k + 2];
-      s3 = _mix(t3) ^ _expandedKey[k + 3];
-    }
-
-    final t0 =
-        (sBox[(s0 >> 24) & 0xFF] << 24) |
-        (sBox[(s1 >> 16) & 0xFF] << 16) |
-        (sBox[(s2 >> 8) & 0xFF] << 8) |
-        sBox[s3 & 0xFF];
-    final t1 =
-        (sBox[(s1 >> 24) & 0xFF] << 24) |
-        (sBox[(s2 >> 16) & 0xFF] << 16) |
-        (sBox[(s3 >> 8) & 0xFF] << 8) |
-        sBox[s0 & 0xFF];
-    final t2 =
-        (sBox[(s2 >> 24) & 0xFF] << 24) |
-        (sBox[(s3 >> 16) & 0xFF] << 16) |
-        (sBox[(s0 >> 8) & 0xFF] << 8) |
-        sBox[s1 & 0xFF];
-    final t3 =
-        (sBox[(s3 >> 24) & 0xFF] << 24) |
-        (sBox[(s0 >> 16) & 0xFF] << 16) |
-        (sBox[(s1 >> 8) & 0xFF] << 8) |
-        sBox[s2 & 0xFF];
-
-    s0 = t0 ^ _expandedKey[56];
-    s1 = t1 ^ _expandedKey[57];
-    s2 = t2 ^ _expandedKey[58];
-    s3 = t3 ^ _expandedKey[59];
-
-    dest[destOff] = (s0 >> 24) & 0xFF;
-    dest[destOff + 1] = (s0 >> 16) & 0xFF;
-    dest[destOff + 2] = (s0 >> 8) & 0xFF;
-    dest[destOff + 3] = s0 & 0xFF;
-
-    dest[destOff + 4] = (s1 >> 24) & 0xFF;
-    dest[destOff + 5] = (s1 >> 16) & 0xFF;
-    dest[destOff + 6] = (s1 >> 8) & 0xFF;
-    dest[destOff + 7] = s1 & 0xFF;
-
-    dest[destOff + 8] = (s2 >> 24) & 0xFF;
-    dest[destOff + 9] = (s2 >> 16) & 0xFF;
-    dest[destOff + 10] = (s2 >> 8) & 0xFF;
-    dest[destOff + 11] = s2 & 0xFF;
-
-    dest[destOff + 12] = (s3 >> 24) & 0xFF;
-    dest[destOff + 13] = (s3 >> 16) & 0xFF;
-    dest[destOff + 14] = (s3 >> 8) & 0xFF;
-    dest[destOff + 15] = s3 & 0xFF;
+    encryptWords(w0, w1, w2, w3, dest, destOff);
   }
 
   static int _mul2(int b) {
     return ((b << 1) ^ (((b & 0x80) != 0) ? 0x1B : 0)) & 0xFF;
-  }
-
-  static int _mix(int w) {
-    final b0 = (w >> 24) & 0xFF;
-    final b1 = (w >> 16) & 0xFF;
-    final b2 = (w >> 8) & 0xFF;
-    final b3 = w & 0xFF;
-
-    final d0 = _mul2(b0) ^ (_mul2(b1) ^ b1) ^ b2 ^ b3;
-    final d1 = b0 ^ _mul2(b1) ^ (_mul2(b2) ^ b2) ^ b3;
-    final d2 = b0 ^ b1 ^ _mul2(b2) ^ (_mul2(b3) ^ b3);
-    final d3 = (_mul2(b0) ^ b0) ^ b1 ^ b2 ^ _mul2(b3);
-
-    return (d0 << 24) | (d1 << 16) | (d2 << 8) | d3;
   }
 }
 
@@ -457,31 +484,45 @@ class AesCtr {
 
   /// Performs CTR encrypt/decrypt in-place on data.
   void cryptPage(int pageId, Uint8List data) {
-    final counterBlock = Uint8List(16);
     final keystream = Uint8List(16);
-    final bd = ByteData.sublistView(counterBlock);
-    bd.setUint64(0, pageId);
+    final c0 = (pageId >> 32) & 0xFFFFFFFF;
+    final c1 = pageId & 0xFFFFFFFF;
+    int c2 = 0;
+    int c3 = 0;
 
     final blocksCount = data.length ~/ 16;
     for (int blockIdx = 0; blockIdx < blocksCount; blockIdx++) {
-      bd.setUint64(8, blockIdx);
-      aes.encryptBlock(counterBlock, 0, keystream, 0);
+      aes.encryptWords(c0, c1, c2, c3, keystream, 0);
       final offset = blockIdx * 16;
-      for (int j = 0; j < 16; j++) {
-        data[offset + j] ^= keystream[j];
-      }
+      data[offset] ^= keystream[0];
+      data[offset + 1] ^= keystream[1];
+      data[offset + 2] ^= keystream[2];
+      data[offset + 3] ^= keystream[3];
+      data[offset + 4] ^= keystream[4];
+      data[offset + 5] ^= keystream[5];
+      data[offset + 6] ^= keystream[6];
+      data[offset + 7] ^= keystream[7];
+      data[offset + 8] ^= keystream[8];
+      data[offset + 9] ^= keystream[9];
+      data[offset + 10] ^= keystream[10];
+      data[offset + 11] ^= keystream[11];
+      data[offset + 12] ^= keystream[12];
+      data[offset + 13] ^= keystream[13];
+      data[offset + 14] ^= keystream[14];
+      data[offset + 15] ^= keystream[15];
+      c3 = (c3 + 1) & 0xFFFFFFFF;
+      if (c3 == 0) c2 = (c2 + 1) & 0xFFFFFFFF;
     }
 
-    // Handle remaining bytes if size is not a multiple of 16
-    final rem = data.length % 16;
+    final rem = data.length & 15;
     if (rem > 0) {
-      bd.setUint64(8, blocksCount);
-      aes.encryptBlock(counterBlock, 0, keystream, 0);
+      aes.encryptWords(c0, c1, c2, c3, keystream, 0);
       final offset = blocksCount * 16;
       for (int j = 0; j < rem; j++) {
         data[offset + j] ^= keystream[j];
       }
     }
+    keystream.fillRange(0, 16, 0);
   }
 
   /// Performs CTR encrypt/decrypt in-place using a unique 16-byte IV/nonce.
@@ -489,26 +530,53 @@ class AesCtr {
     if (iv.length != 16) {
       throw ArgumentError.value(iv.length, 'iv.length', 'AES-CTR IV must be 16 bytes.');
     }
-    final counterBlock = Uint8List.fromList(iv);
+    int c0 = (iv[0] << 24) | (iv[1] << 16) | (iv[2] << 8) | iv[3];
+    int c1 = (iv[4] << 24) | (iv[5] << 16) | (iv[6] << 8) | iv[7];
+    int c2 = (iv[8] << 24) | (iv[9] << 16) | (iv[10] << 8) | iv[11];
+    int c3 = (iv[12] << 24) | (iv[13] << 16) | (iv[14] << 8) | iv[15];
     final keystream = Uint8List(16);
 
-    int offset = 0;
-    while (offset < data.length) {
-      aes.encryptBlock(counterBlock, 0, keystream, 0);
-      final chunk = (data.length - offset) < 16 ? (data.length - offset) : 16;
-      for (int j = 0; j < chunk; j++) {
-        data[offset + j] ^= keystream[j];
-      }
-      offset += chunk;
-      // Increment 128-bit big-endian counter block.
-      for (int b = 15; b >= 0; b--) {
-        final next = (counterBlock[b] + 1) & 0xFF;
-        counterBlock[b] = next;
-        if (next != 0) break;
+    final fullBlocks = data.length ~/ 16;
+    for (int blockIdx = 0; blockIdx < fullBlocks; blockIdx++) {
+      aes.encryptWords(c0, c1, c2, c3, keystream, 0);
+      final offset = blockIdx * 16;
+      data[offset] ^= keystream[0];
+      data[offset + 1] ^= keystream[1];
+      data[offset + 2] ^= keystream[2];
+      data[offset + 3] ^= keystream[3];
+      data[offset + 4] ^= keystream[4];
+      data[offset + 5] ^= keystream[5];
+      data[offset + 6] ^= keystream[6];
+      data[offset + 7] ^= keystream[7];
+      data[offset + 8] ^= keystream[8];
+      data[offset + 9] ^= keystream[9];
+      data[offset + 10] ^= keystream[10];
+      data[offset + 11] ^= keystream[11];
+      data[offset + 12] ^= keystream[12];
+      data[offset + 13] ^= keystream[13];
+      data[offset + 14] ^= keystream[14];
+      data[offset + 15] ^= keystream[15];
+      c3 = (c3 + 1) & 0xFFFFFFFF;
+      if (c3 == 0) {
+        c2 = (c2 + 1) & 0xFFFFFFFF;
+        if (c2 == 0) {
+          c1 = (c1 + 1) & 0xFFFFFFFF;
+          if (c1 == 0) {
+            c0 = (c0 + 1) & 0xFFFFFFFF;
+          }
+        }
       }
     }
-    counterBlock.fillRange(0, counterBlock.length, 0);
-    keystream.fillRange(0, keystream.length, 0);
+
+    final rem = data.length & 15;
+    if (rem > 0) {
+      aes.encryptWords(c0, c1, c2, c3, keystream, 0);
+      final offset = fullBlocks * 16;
+      for (int j = 0; j < rem; j++) {
+        data[offset + j] ^= keystream[j];
+      }
+    }
+    keystream.fillRange(0, 16, 0);
   }
 
   /// Zeroizes the underlying AES-256 expanded key schedule.

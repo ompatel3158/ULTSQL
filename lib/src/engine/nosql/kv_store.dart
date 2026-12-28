@@ -20,6 +20,8 @@ class KVStore {
 
   final Map<String, _KVEntry> _hotCache = {};
   bool _initialized = false;
+  PreparedStatement? _setStmt;
+  PreparedStatement? _deleteStmt;
 
   KVStore(this.db);
 
@@ -82,7 +84,7 @@ class KVStore {
     final expiresAt = (ttl != null) ? (now + ttl.inMilliseconds) : 0;
 
     final (rawVal, typeCode) = _serialize(value);
-    final stmt = db.prepare('REPLACE INTO $tableName VALUES (?, ?, ?, ?);');
+    final stmt = _setStmt ??= db.prepare('REPLACE INTO $tableName VALUES (?, ?, ?, ?);');
     stmt.executeSync([DbText(key), DbText(rawVal), DbInt(expiresAt), DbInt(typeCode)]);
     _hotCache[key] = _KVEntry(value: value, expiresAt: expiresAt);
   }
@@ -110,7 +112,7 @@ class KVStore {
   /// Deletes [key] from the store. Returns `true` if key was present.
   Future<bool> delete(String key) async {
     await _ensureInitialized();
-    final stmt = db.prepare('DELETE FROM $tableName WHERE kv_key = ?;');
+    final stmt = _deleteStmt ??= db.prepare('DELETE FROM $tableName WHERE kv_key = ?;');
     stmt.executeSync([DbText(key)]);
     return _hotCache.remove(key) != null;
   }
