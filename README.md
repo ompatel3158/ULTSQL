@@ -997,8 +997,9 @@ ULTSQL enforces cryptographic verification at the front door before any table pa
 - **Active Bit-Flip & Swap Trapping**: The HMAC tag binds `pageId || ciphertext`. If an attacker flips a single bit or attempts to swap page files on disk, the signature check fails and throws `DatabaseIntegrityException` before page deserialization, preventing cold-data tampering and memory poisoning.
 - **Constant-Time Verification**: Uses `CryptoSecurity.constantTimeEquals` to eliminate timing side-channel attacks during authentication.
 
-### 3. Key Derivation & Memory Zeroization
-- **PBKDF2-HMAC-SHA256**: 10,000 iterations using a cryptographically secure 16-byte random salt (`Random.secure()`) generates separate 256-bit encryption (`AES-256-CTR`) and authentication (`HMAC-SHA256`) keys.
+### 3. Key Derivation, AES-256 Implementation Note & Memory Zeroization
+- **PBKDF2-HMAC-SHA256**: Uses a cryptographically secure 16-byte random salt (`Random.secure()`) to derive separate 256-bit encryption (`AES-256-CTR`) and authentication (`HMAC-SHA256`) keys.
+- **AES-256 T-table Side-Channel Note**: Pure-Dart `Aes256` uses standard 32-bit lookup tables (`Te0..Te3`) for high embedded throughput (~109 MB/s pure Dart). Classic table-lookup AES is well suited for local, mobile, and single-user embedded at-rest storage; on shared multi-tenant cloud hosts where local cache-timing side channels are in scope, prefer hardware AES-NI or a constant-time bitsliced AES implementation.
 - **Memory Zeroization**: Calling `db.close()` immediately invokes `DerivedKeys.wipe()`, overwriting all in-memory cryptographic key buffers with zeros to protect against memory inspection, RAM dumps, and cold-boot attacks.
 
 ### 4. Dynamic TLS 1.3 Transport Encryption (PGWire Server)
@@ -1393,6 +1394,9 @@ ULTSQL provides converged local single-node performance alongside advanced multi
 - **Multi-Process Concurrency**: Multi-process concurrency supports shared read-only locks (`Database(path, readOnly: true)` using `FileLock.shared`) alongside short-lived exclusive writer locks. Configurable lock timeout backoff (`lockTimeout: Duration(seconds: 3)`) prevents immediate lock exceptions under write contention.
 - **P2P Delta-CRDT & Streaming FDW**: Multi-device synchronization is powered by delta-state CRDTs with Hybrid Logical Clocks (HLC) and deletion tombstones (`P2pSyncNode`). External CSV/JSON files are queried via streaming RFC 4180 Foreign Data Wrappers (`FdwManager`) without whole-file memory buffering.
 - **Distributed Raft Consensus Engine**: Distributed multi-node clustering and State Machine Replication (SMR) are available via `RaftClusterNode` with randomized election timers, leader heartbeats, and quorum log replication (`(N/2)+1`).
+- **HNSW Recall Tuning**: For high-dimensional embeddings (e.g., 768d RAG corpora), default `efSearch=50` prioritizes sub-millisecond latency with a lazy hub cap (`4 * maxM` → `2 * maxM`). Raise `efSearch` (e.g., `100–200`) when higher Recall@10 is required on near-orthogonal high-dimensional vectors.
+- **Direct `FtsIndex` Contract**: `FtsIndex` defaults to `autoSave: false` for fast bulk indexing (the single-row SQL `INSERT` path passes `autoSave: true`). Direct callers must call `saveSync()` after bulk `addDocumentSync()` loads. Posting `slotId` values are encoded as 16-bit unsigned integers (`< 65,536` per page).
+- **Catalog Cross-Process Reload Throttle**: `Catalog.getTableSchema()` / `hasTable()` check disk immediately on cache misses and `saveSync()`, and throttle `stat()` checks on cache hits to once every 250 ms (`_diskCheckIntervalMs`), so external DDL (`ALTER`/`DROP`) on an already-cached table may take up to 250 ms to appear in another process.
 
 ---
 

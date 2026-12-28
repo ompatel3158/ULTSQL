@@ -216,7 +216,7 @@
           Low-level binary slotted pages (4KB/8KB) with zero-copy row deserialization and variable-length record packing
           directly on disk.
         </p>
-        <div class="feature-metric-chip" data-metric="batch_ingest"></div>
+        <div class="feature-metric-chip" data-metric="bulk_ingest_50k"></div>
         <pre class="feature-code-box"><code>// Direct vectorized slotted-page batch ingestion
 final stmt = db.prepare('INSERT INTO logs VALUES (?, ?, ?);');
 stmt.executeBatchSync(batchRows); // Direct binary slot packing</code></pre>
@@ -265,7 +265,7 @@ SET engine_option wal_checkpoint = true;</code></pre>
           Bulk-sorts leaf keys to build indexes in a single cache-coherent sequential pass, achieving sub-millisecond
           index creation even on massive datasets.
         </p>
-        <div class="feature-metric-chip" data-metric="index"></div>
+        <div class="feature-metric-chip" data-metric="create_index_50k"></div>
         <pre class="feature-code-box"><code>CREATE INDEX idx_users_age ON users(age);
 -- Bottom-up single-pass parent node generation</code></pre>
         <div class="feature-card-footer">
@@ -288,7 +288,7 @@ SET engine_option wal_checkpoint = true;</code></pre>
           Direct B+ Tree index traversal bypassing AST and parser overhead. Achieves ultra-low latency point reads on
           prepared statements.
         </p>
-        <div class="feature-metric-chip" data-metric="point"></div>
+        <div class="feature-metric-chip" data-metric="point_lookup_prepared_50k"></div>
         <pre class="feature-code-box"><code>final stmt = db.prepare('SELECT * FROM users WHERE id = ?;');
 final res = stmt.executeSync([DbInt(42)]);</code></pre>
         <div class="feature-card-footer">
@@ -314,7 +314,7 @@ final res = stmt.executeSync([DbInt(42)]);</code></pre>
           MongoDB-style collections (`db.collection`), dotted JSON path queries, array operations, and in-place atomic
           mutations ($set, $inc, $push).
         </p>
-        <div class="feature-metric-chip" data-metric="doc_insert"></div>
+        <div class="feature-metric-chip" data-metric="nosql_doc_point_50k"></div>
         <pre class="feature-code-box"><code>final users = db.collection('users');
 await users.insertOne({'name': 'Alice', 'score': 95000});
 final docs = await users.find({'score': {r'$gte': 80000}}).toList();</code></pre>
@@ -339,7 +339,7 @@ final docs = await users.find({'score': {r'$gte': 80000}}).toList();</code></pre
           High-throughput embedded Key-Value cache with hot in-memory lookups, atomic WAL persistence, TTL expiration,
           and atomic numeric counters.
         </p>
-        <div class="feature-metric-chip" data-metric="kv_get"></div>
+        <div class="feature-metric-chip" data-metric="kv_get_hot_10k"></div>
         <pre class="feature-code-box"><code>await db.kv.set('auth:token', 'xyz', ttl: Duration(hours: 1));
 final token = await db.kv.get('auth:token');
 await db.kv.incr('hits:counter', 5);</code></pre>
@@ -387,7 +387,7 @@ WHERE (doc->'telemetry'->>'battery')::INT > 80;</code></pre>
           Integrated Hierarchical Navigable Small World (HNSW) vector graphs. Run sub-millisecond Approximate Nearest
           Neighbor (ANN) search inside your database.
         </p>
-        <div class="feature-metric-chip" data-metric="vec_query"></div>
+        <div class="feature-metric-chip" data-metric="vec_hnsw_query_5k_128d"></div>
         <pre class="feature-code-box"><code>CREATE INDEX idx_emb ON docs(embedding) USING HNSW;
 SELECT id, vector_distance(embedding, '[0.1, 0.9]') AS d
 FROM docs ORDER BY d ASC LIMIT 5;</code></pre>

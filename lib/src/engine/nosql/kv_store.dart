@@ -156,14 +156,34 @@ class KVStore {
 
     final rows = List<List<dynamic>>.filled(entries.length, const []);
     int idx = 0;
-    for (final e in entries.entries) {
-      final (rawVal, typeCode) = _serialize(e.value);
-      rows[idx++] = [e.key, rawVal, expiresAt, typeCode];
-    }
+    entries.forEach((key, value) {
+      final String rawVal;
+      final int typeCode;
+      if (value is String) {
+        rawVal = value;
+        typeCode = 4;
+      } else if (value is int) {
+        rawVal = value.toString();
+        typeCode = 1;
+      } else if (value is double) {
+        rawVal = value.toString();
+        typeCode = 2;
+      } else if (value is bool) {
+        rawVal = value ? 'true' : 'false';
+        typeCode = 3;
+      } else if (value == null) {
+        rawVal = '';
+        typeCode = 0;
+      } else {
+        rawVal = jsonEncode(value);
+        typeCode = 5;
+      }
+      rows[idx++] = [key, rawVal, expiresAt, typeCode];
+    });
     db.turboInsertBatchSync(tableName, rows);
-    for (final e in entries.entries) {
-      _hotCache[e.key] = _KVEntry(value: e.value, expiresAt: expiresAt);
-    }
+    entries.forEach((key, value) {
+      _hotCache[key] = _KVEntry(value: value, expiresAt: expiresAt);
+    });
   }
 
   /// Returns all active keys, optionally filtered by a glob wildcard [pattern].

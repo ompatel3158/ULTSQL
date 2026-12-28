@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -1072,13 +1073,59 @@ class FilterNode extends PlanNode {
   }
 }
 
+class _JoinedRowView extends MapBase<String, DbValue> {
+  Map<String, DbValue> left = const {};
+  Map<String, DbValue> right = const {};
+
+  @override
+  DbValue? operator [](Object? key) => right[key] ?? left[key];
+
+  @override
+  void operator []=(String key, DbValue value) =>
+      throw UnsupportedError('JoinedRowView is read-only');
+
+  @override
+  void clear() => throw UnsupportedError('JoinedRowView is read-only');
+
+  @override
+  Iterable<String> get keys sync* {
+    for (final k in left.keys) {
+      if (!right.containsKey(k)) yield k;
+    }
+    yield* right.keys;
+  }
+
+  @override
+  DbValue? remove(Object? key) =>
+      throw UnsupportedError('JoinedRowView is read-only');
+}
+
 class ProjectNode extends PlanNode {
   final PlanNode child;
   final List<Projection> projections;
   late final List<JitClosure> _jitProjs;
+  late final List<bool> _isStar;
+  late final List<String> _outputKeys;
+  late final List<String?> _directLookupKeys;
 
   ProjectNode(this.child, this.projections) {
     _jitProjs = projections.map((p) => JitCompiler.compile(p.expr)).toList();
+    _isStar = <bool>[];
+    _outputKeys = <String>[];
+    _directLookupKeys = <String?>[];
+    for (final proj in projections) {
+      final expr = proj.expr;
+      final star = expr is VariableExpr && expr.path.first == '*';
+      _isStar.add(star);
+      if (proj.alias != null) {
+        _outputKeys.add(proj.alias!);
+      } else if (expr is VariableExpr) {
+        _outputKeys.add(expr.fullName);
+      } else {
+        _outputKeys.add(exprToSqlString(expr));
+      }
+      _directLookupKeys.add(!star && expr is VariableExpr ? expr.fullName : null);
+    }
   }
 
   @override
@@ -1086,25 +1133,26 @@ class ProjectNode extends PlanNode {
 
   @override
   Map<String, DbValue>? next() {
-    final row = child.next();
+    final c = child;
+    final Map<String, DbValue>? row;
+    if (c is IndexJoinNode) {
+      row = c.nextVolatile();
+    } else if (c is HashJoinNode) {
+      row = c.nextVolatile();
+    } else {
+      row = c.next();
+    }
     if (row == null) return null;
 
     final projectedRow = <String, DbValue>{};
     for (int i = 0; i < projections.length; i++) {
-      final proj = projections[i];
-      if (proj.expr is VariableExpr &&
-          (proj.expr as VariableExpr).path.first == '*') {
+      if (_isStar[i]) {
         projectedRow.addAll(row);
         continue;
       }
-      final val = _jitProjs[i](row);
-      if (proj.alias != null) {
-        projectedRow[proj.alias!] = val;
-      } else if (proj.expr is VariableExpr) {
-        projectedRow[(proj.expr as VariableExpr).fullName] = val;
-      } else {
-        projectedRow[exprToSqlString(proj.expr)] = val;
-      }
+      final directKey = _directLookupKeys[i];
+      final val = (directKey != null ? row[directKey] : null) ?? _jitProjs[i](row);
+      projectedRow[_outputKeys[i]] = val;
     }
     return projectedRow;
   }
@@ -2688,6 +2736,7 @@ class HashJoinNode extends PlanNode {
 
   static Object? _joinKey(DbValue val) {
     if (val is DbNull) return null;
+    if (val is DbBool) return val.value;
     if (val is DbInt) return val.value;
     if (val is DbDouble) {
       final d = val.value;
@@ -2758,14 +2807,21 @@ class HashJoinNode extends PlanNode {
     }
   }
 
-  @override
-  Map<String, DbValue>? next() {
+  final _JoinedRowView _volatileView = _JoinedRowView();
+
+  Map<String, DbValue>? _nextInternal(bool volatile) {
     while (true) {
       // 1. If we are currently streaming unmatched right rows:
       if (_unmatchedRightIterator != null) {
         if (_unmatchedRightIterator!.moveNext()) {
           final rightRow = _unmatchedRightIterator!.current;
-          return Map<String, DbValue>.of(_createLeftNullRow())..addAll(rightRow);
+          final leftNull = _createLeftNullRow();
+          if (volatile) {
+            return _volatileView
+              ..left = leftNull
+              ..right = rightRow;
+          }
+          return Map<String, DbValue>.of(leftNull)..addAll(rightRow);
         } else {
           return null; // All done!
         }
@@ -2776,6 +2832,11 @@ class HashJoinNode extends PlanNode {
         final rightRow = _currentMatches![_matchIdx++];
         if (isRightJoin || isFullJoin) {
           _seenRightRows.add(rightRow);
+        }
+        if (volatile) {
+          return _volatileView
+            ..left = _currentLeftRow!
+            ..right = rightRow;
         }
         return Map<String, DbValue>.of(_currentLeftRow!)..addAll(rightRow);
       }
@@ -2805,12 +2866,24 @@ class HashJoinNode extends PlanNode {
       } else {
         _currentMatches = null;
         if (isLeftJoin || isFullJoin) {
-          return Map<String, DbValue>.of(_currentLeftRow!)
-            ..addAll(_createNullRow());
+          final nullRow = _createNullRow();
+          if (volatile) {
+            return _volatileView
+              ..left = _currentLeftRow!
+              ..right = nullRow;
+          }
+          return Map<String, DbValue>.of(_currentLeftRow!)..addAll(nullRow);
         }
       }
     }
   }
+
+  /// Returns a reused zero-copy view valid only until the next call.
+  /// Safe for streaming consumers like [ProjectNode] that read immediately.
+  Map<String, DbValue>? nextVolatile() => _nextInternal(true);
+
+  @override
+  Map<String, DbValue>? next() => _nextInternal(false);
 
   @override
   void close() {
@@ -3762,6 +3835,9 @@ class IndexJoinNode extends PlanNode {
   Page? _pinnedPage;
   int? _pinnedPageId;
   final Map<double, Map<String, DbValue>?> _joinCache = {};
+  final _JoinedRowView _volatileView = _JoinedRowView();
+  Map<String, DbValue>? _cachedRightNullRow;
+  Map<String, DbValue>? _cachedLeftNullRow;
 
   final List<Map<String, DbValue>> _allRightRows = [];
   final Set<Map<String, DbValue>> _seenRightRows = {};
@@ -3782,12 +3858,24 @@ class IndexJoinNode extends PlanNode {
   }
 
   Map<String, DbValue> _createNullRow() {
+    if (_cachedRightNullRow != null) return _cachedRightNullRow!;
     final nullRow = <String, DbValue>{};
     for (final colName in rightSchema.columnNames) {
       nullRow['${rightSchema.name}.$colName'] = DbNull();
       nullRow[colName] = DbNull();
     }
-    return nullRow;
+    return _cachedRightNullRow = nullRow;
+  }
+
+  Map<String, DbValue> _createLeftNullRow() {
+    if (_cachedLeftNullRow != null) return _cachedLeftNullRow!;
+    final leftNullRow = <String, DbValue>{};
+    if (leftColumns != null) {
+      for (final col in leftColumns!) {
+        leftNullRow[col] = DbNull();
+      }
+    }
+    return _cachedLeftNullRow = leftNullRow;
   }
 
   @override
@@ -3837,20 +3925,26 @@ class IndexJoinNode extends PlanNode {
     return true;
   }
 
-  @override
-  Map<String, DbValue>? next() {
+  Map<String, DbValue>? _emitJoined(
+    Map<String, DbValue> leftRow,
+    Map<String, DbValue> rightRow,
+    bool volatile,
+  ) {
+    if (volatile) {
+      return _volatileView
+        ..left = leftRow
+        ..right = rightRow;
+    }
+    return Map<String, DbValue>.of(leftRow)..addAll(rightRow);
+  }
+
+  Map<String, DbValue>? _nextInternal(bool volatile) {
     while (true) {
       // 1. If we are streaming unmatched right rows
       if (_unmatchedRightIterator != null) {
         if (_unmatchedRightIterator!.moveNext()) {
           final rightRow = _unmatchedRightIterator!.current;
-          final leftNullRow = <String, DbValue>{};
-          if (leftColumns != null) {
-            for (final col in leftColumns!) {
-              leftNullRow[col] = DbNull();
-            }
-          }
-          return Map<String, DbValue>.from(leftNullRow)..addAll(rightRow);
+          return _emitJoined(_createLeftNullRow(), rightRow, volatile);
         } else {
           return null; // All done!
         }
@@ -3869,7 +3963,7 @@ class IndexJoinNode extends PlanNode {
         return null;
       }
 
-      final keyVal = _jitLeftKey(leftRow);
+      final keyVal = leftRow[leftJoinCol] ?? _jitLeftKey(leftRow);
       final double? searchKey = keyVal is DbInt
           ? keyVal.value.toDouble()
           : (keyVal is DbDouble ? keyVal.value : null);
@@ -3886,20 +3980,17 @@ class IndexJoinNode extends PlanNode {
                 }
               }
             }
-            final mergedRow = Map<String, DbValue>.from(leftRow)
-              ..addAll(rightRow);
-            return mergedRow;
+            return _emitJoined(leftRow, rightRow, volatile);
           }
           if (isLeftJoin || isFullJoin) {
-            final nullRow = _createNullRow();
-            final mergedRow = Map<String, DbValue>.from(leftRow)
-              ..addAll(nullRow);
-            return mergedRow;
+            return _emitJoined(leftRow, _createNullRow(), volatile);
           }
           continue;
         }
 
-        final ptr = rightIndex.searchSync([searchKey]);
+        final ptr = rightIndex.keyColumns == 1
+            ? rightIndex.searchKey1Sync(searchKey)
+            : rightIndex.searchSync([searchKey]);
         if (ptr != null) {
           if (_pinnedPageId != ptr.pageId) {
             if (_pinnedPage != null) {
@@ -3943,27 +4034,28 @@ class IndexJoinNode extends PlanNode {
                   }
                 }
               }
-              final mergedRow = Map<String, DbValue>.from(leftRow)
-                ..addAll(rightRow);
-              return mergedRow;
+              return _emitJoined(leftRow, rightRow, volatile);
             }
           }
         }
         _joinCache[searchKey] = null;
         if (isLeftJoin || isFullJoin) {
-          final nullRow = _createNullRow();
-          final mergedRow = Map<String, DbValue>.from(leftRow)..addAll(nullRow);
-          return mergedRow;
+          return _emitJoined(leftRow, _createNullRow(), volatile);
         }
       } else {
         if (isLeftJoin || isFullJoin) {
-          final nullRow = _createNullRow();
-          final mergedRow = Map<String, DbValue>.from(leftRow)..addAll(nullRow);
-          return mergedRow;
+          return _emitJoined(leftRow, _createNullRow(), volatile);
         }
       }
     }
   }
+
+  /// Returns a reused zero-copy view valid only until the next call.
+  /// Safe for streaming consumers like [ProjectNode] that read immediately.
+  Map<String, DbValue>? nextVolatile() => _nextInternal(true);
+
+  @override
+  Map<String, DbValue>? next() => _nextInternal(false);
 
   @override
   void close() {

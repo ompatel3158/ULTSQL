@@ -1176,27 +1176,20 @@ class RowTableFile {
 
   void deleteRecordSync(int pageId, int slotId, int currentTxId) {
     final page = cache.pinPageSync(filePath, pageId);
-    final recBytes = SlottedPageHelper.getRecord(page, slotId);
-    if (recBytes != null) {
-      try {
-        final mvccRecord = MvccRecord.fromBytes(recBytes);
-        final updatedRecord = MvccRecord(
-          xmin: mvccRecord.xmin,
-          xmax: currentTxId,
-          rollPtr: mvccRecord.rollPtr,
-          rowData: mvccRecord.rowData,
-        );
+    final bd = page.byteData;
+    final rowCount = bd.getUint16(1);
+    if (slotId >= 0 && slotId < rowCount) {
+      final slotOffset = SlottedPageHelper.headerSize + slotId * 4;
+      final offset = bd.getUint16(slotOffset);
+      final recLen = bd.getUint16(slotOffset + 2);
+      if (recLen >= 12 && offset + recLen <= page.data.length) {
         cache.logPageBeforeModifySync(filePath, pageId);
-        final slotOffset = SlottedPageHelper.headerSize + slotId * 4;
-        final offset = page.byteData.getUint16(slotOffset);
-        page.data.setAll(offset, updatedRecord.toBytes());
+        bd.setUint32(offset + 4, currentTxId);
         cache.unpinPageSync(filePath, pageId, isDirty: true);
-      } catch (_) {
-        cache.unpinPageSync(filePath, pageId, isDirty: false);
+        return;
       }
-    } else {
-      cache.unpinPageSync(filePath, pageId, isDirty: false);
     }
+    cache.unpinPageSync(filePath, pageId, isDirty: false);
   }
 
   RowCursor scanSync({

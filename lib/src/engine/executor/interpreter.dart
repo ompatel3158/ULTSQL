@@ -4315,6 +4315,51 @@ END;
                   }
                   btree.insertSortedBatchSync(sortedKeys, sortedPageIds, sortedSlotIds, 1);
                   continue;
+                } else if (allInts && minK >= 0 && maxK <= 9007199254740991.0) {
+                  // O(N) 8-bit LSD radix sort for non-negative 53-bit integer keys
+                  // (including BTreeIndex.stringToKey hashes).
+                  var curKeys = Int64List(validCount);
+                  var curPages = Int32List(validCount);
+                  var curSlots = Int32List(validCount);
+                  var nextKeys = Int64List(validCount);
+                  var nextPages = Int32List(validCount);
+                  var nextSlots = Int32List(validCount);
+                  final maxInt = maxK.toInt();
+                  for (int i = 0; i < validCount; i++) {
+                    curKeys[i] = keysList[i].toInt();
+                    curPages[i] = pageIds[i];
+                    curSlots[i] = slotIds[i];
+                  }
+                  final counts = Int32List(256);
+                  for (int shift = 0; shift <= 48; shift += 8) {
+                    if (shift > 0 && (maxInt >> shift) == 0) break;
+                    counts.fillRange(0, 256, 0);
+                    for (int i = 0; i < validCount; i++) {
+                      counts[(curKeys[i] >> shift) & 0xFF]++;
+                    }
+                    int sum = 0;
+                    for (int b = 0; b < 256; b++) {
+                      final c = counts[b];
+                      counts[b] = sum;
+                      sum += c;
+                    }
+                    for (int i = 0; i < validCount; i++) {
+                      final k = curKeys[i];
+                      final pos = counts[(k >> shift) & 0xFF]++;
+                      nextKeys[pos] = k;
+                      nextPages[pos] = curPages[i];
+                      nextSlots[pos] = curSlots[i];
+                    }
+                    final tk = curKeys; curKeys = nextKeys; nextKeys = tk;
+                    final tp = curPages; curPages = nextPages; nextPages = tp;
+                    final ts = curSlots; curSlots = nextSlots; nextSlots = ts;
+                  }
+                  final sortedKeys = Float64List(validCount);
+                  for (int i = 0; i < validCount; i++) {
+                    sortedKeys[i] = curKeys[i].toDouble();
+                  }
+                  btree.insertSortedBatchSync(sortedKeys, curPages, curSlots, 1);
+                  continue;
                 } else {
                   final order = List<int>.generate(validCount, (i) => i);
                   order.sort((a, b) => keysList[a].compareTo(keysList[b]));
