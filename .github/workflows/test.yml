@@ -25,7 +25,7 @@ jobs:
       - name: Run Dart Analyzer
         run: dart analyze bin lib --no-fatal-warnings
 
-      - name: Run Full Functional Test Suite (78 files)
+      - name: Run Full Functional Test Suite (79 files)
         run: >
           flutter test --concurrency=2
           test/adversarial_audit_defects_test.dart
@@ -69,6 +69,7 @@ jobs:
           test/out_of_process_crash_test.dart
           test/page_cache_test.dart
           test/pg_wire_concurrent_test.dart
+          test/pg_wire_driver_interop_test.dart
           test/pg_wire_extended_test.dart
           test/pg_wire_server_test.dart
           test/phase_3_4_5_all_features_test.dart

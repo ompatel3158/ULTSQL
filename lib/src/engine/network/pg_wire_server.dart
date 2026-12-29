@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import '../cache/page_cache.dart';
 import '../executor/interpreter.dart';
 import '../executor/value.dart';
+import '../parser/ast.dart';
 
 /// Embedded PostgreSQL Wire Protocol (Port 5432) TCP server daemon for UltSQL.
 ///
@@ -235,6 +236,7 @@ class _PgPortal {
   final List<int> resultFormatCodes;
   QueryResult? cachedResult;
   int rowOffset = 0;
+  bool describedRowDesc = false;
 
   _PgPortal({
     required this.name,
@@ -405,6 +407,7 @@ class _PgConnectionHandler {
     _sendParameterStatus('DateStyle', 'ISO, MDY');
     _sendParameterStatus('integer_datetimes', 'on');
     _sendParameterStatus('TimeZone', 'UTC');
+    _sendParameterStatus('standard_conforming_strings', 'on');
     _sendBackendKeyData(12345, 67890);
     _sendReadyForQuery();
   }
@@ -842,8 +845,16 @@ class _PgConnectionHandler {
     }
 
     final rw = _rewritePlaceholders(query);
+    final inferred = _inferParamOids(rw.sql, rw.paramCount);
     while (paramOids.length < rw.paramCount) {
       paramOids.add(0);
+    }
+    for (int i = 0; i < rw.paramCount; i++) {
+      if ((paramOids[i] == 0 || paramOids[i] == 705) &&
+          i < inferred.length &&
+          inferred[i] != 0) {
+        paramOids[i] = inferred[i];
+      }
     }
     _preparedStatements[stmtName] = _PgPreparedStatement(
       name: stmtName,
@@ -858,6 +869,120 @@ class _PgConnectionHandler {
     buf.addByte(49); // '1' ParseComplete
     buf.add(_encodeInt32(4));
     _safeAdd(buf.takeBytes());
+  }
+
+  static int _oidForDataType(DataType type) {
+    switch (type) {
+      case DataType.integer:
+        return 20; // int8
+      case DataType.double:
+        return 701; // float8
+      case DataType.decimal:
+        return 1700; // numeric
+      case DataType.boolean:
+        return 16; // bool
+      case DataType.blob:
+        return 17; // bytea
+      case DataType.json:
+        return 114; // json
+      case DataType.uuid:
+        return 2950; // uuid
+      case DataType.datetime:
+        return 1184; // timestamptz
+      case DataType.text:
+      case DataType.vector:
+        return 25; // text
+    }
+  }
+
+  List<int> _inferParamOids(String rewrittenSql, int paramCount) {
+    final oids = List<int>.filled(paramCount, 0);
+    if (paramCount == 0) return oids;
+    final clean = rewrittenSql.trim().replaceAll(RegExp(r';\s*$'), '');
+    // INSERT INTO tbl [(c1, c2, ...)] VALUES (?, ?, ...)
+    final insMatch = RegExp(
+      r'^\s*insert\s+into\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\(([^)]*)\))?\s*values\s*\(([^)]*)\)',
+      caseSensitive: false,
+    ).firstMatch(clean);
+    if (insMatch != null) {
+      final tbl = insMatch.group(1)!.toLowerCase();
+      final schema = db.catalog.getTableSchema(tbl);
+      if (schema != null) {
+        final colListRaw = insMatch.group(2);
+        final valListRaw = insMatch.group(3)!;
+        final colNames = colListRaw != null
+            ? colListRaw.split(',').map((s) => s.trim().toLowerCase()).toList()
+            : schema.columnNamesLower;
+        final vals = valListRaw.split(',');
+        int pIdx = 0;
+        for (int i = 0; i < vals.length && pIdx < paramCount; i++) {
+          if (vals[i].trim() == '?') {
+            if (i < colNames.length) {
+              final ci = schema.columnNamesLower.indexOf(colNames[i]);
+              if (ci != -1 && ci < schema.columnTypes.length) {
+                oids[pIdx] = _oidForDataType(schema.columnTypes[ci]);
+              }
+            }
+            pIdx++;
+          }
+        }
+        return oids;
+      }
+    }
+    // UPDATE tbl SET col1 = ?, ... [WHERE col2 = ?]
+    final updMatch = RegExp(
+      r'^\s*update\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+set\s+(.+)$',
+      caseSensitive: false,
+      dotAll: true,
+    ).firstMatch(clean);
+    if (updMatch != null) {
+      final tbl = updMatch.group(1)!.toLowerCase();
+      final schema = db.catalog.getTableSchema(tbl);
+      if (schema != null) {
+        final assignMatches = RegExp(
+          r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*\?',
+        ).allMatches(updMatch.group(2)!);
+        int pIdx = 0;
+        for (final m in assignMatches) {
+          if (pIdx >= paramCount) break;
+          final ci = schema.columnNamesLower.indexOf(m.group(1)!.toLowerCase());
+          if (ci != -1 && ci < schema.columnTypes.length) {
+            oids[pIdx] = _oidForDataType(schema.columnTypes[ci]);
+          }
+          pIdx++;
+        }
+        return oids;
+      }
+    }
+    // SELECT ... FROM tbl ... WHERE col = ? [AND col2 = ?]
+    final selTblMatch = RegExp(
+      r'\bfrom\s+([a-zA-Z_][a-zA-Z0-9_]*)\b',
+      caseSensitive: false,
+    ).firstMatch(clean);
+    final whereMatch = RegExp(
+      r'\bwhere\s+(.+)$',
+      caseSensitive: false,
+      dotAll: true,
+    ).firstMatch(clean);
+    if (selTblMatch != null && whereMatch != null) {
+      final tbl = selTblMatch.group(1)!.toLowerCase();
+      final schema = db.catalog.getTableSchema(tbl);
+      if (schema != null) {
+        final cmpMatches = RegExp(
+          r'([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:=|!=|<>|<=|>=|<|>)\s*\?',
+        ).allMatches(whereMatch.group(1)!);
+        int pIdx = 0;
+        for (final m in cmpMatches) {
+          if (pIdx >= paramCount) break;
+          final ci = schema.columnNamesLower.indexOf(m.group(1)!.toLowerCase());
+          if (ci != -1 && ci < schema.columnTypes.length) {
+            oids[pIdx] = _oidForDataType(schema.columnTypes[ci]);
+          }
+          pIdx++;
+        }
+      }
+    }
+    return oids;
   }
 
   static DbValue _decodeBindParam(List<int> raw, int formatCode, int oid) {
@@ -904,7 +1029,8 @@ class _PgConnectionHandler {
         if (v != null) return DbDouble(v);
         break;
       case 16:
-        return DbBool(str == 't' || str == 'true' || str == '1');
+        final b = str.trim().toLowerCase();
+        return DbBool(b == 't' || b == 'true' || b == '1' || b == 'y' || b == 'yes' || b == 'on');
       case 114:
       case 3802:
         try {
@@ -1140,6 +1266,135 @@ class _PgConnectionHandler {
       );
     }
 
+    if (lower.contains('pg_catalog.pg_database')) {
+      return QueryResult(
+        columns: [
+          'Name',
+          'Owner',
+          'Encoding',
+          'Locale Provider',
+          'Collate',
+          'Ctype',
+          'Locale',
+          'ICU Rules',
+          'Access privileges',
+        ],
+        rows: [
+          [
+            DbText('main'),
+            DbText(expectedUsername),
+            DbText('UTF8'),
+            DbText('libc'),
+            DbText('C'),
+            DbText('C'),
+            const DbNull(),
+            const DbNull(),
+            DbText('(none)'),
+          ],
+        ],
+        message: '1 row',
+      );
+    }
+
+    if (lower.contains('pg_catalog.pg_roles')) {
+      return QueryResult(
+        columns: [
+          'rolname',
+          'rolsuper',
+          'rolinherit',
+          'rolcreaterole',
+          'rolcreatedb',
+          'rolcanlogin',
+          'rolconnlimit',
+          'rolvaliduntil',
+          'rolreplication',
+          'rolbypassrls',
+        ],
+        rows: [
+          [
+            DbText(expectedUsername),
+            DbBool(true),
+            DbBool(true),
+            DbBool(true),
+            DbBool(true),
+            DbBool(true),
+            DbInt(-1),
+            const DbNull(),
+            DbBool(true),
+            DbBool(false),
+          ],
+        ],
+        message: '1 row',
+      );
+    }
+
+    if (lower.contains('pg_catalog.pg_class')) {
+      if (lower.contains('operator(pg_catalog.~)')) {
+        final patMatch = RegExp(r"'\^\(([^)]+)\)\$'").firstMatch(clean);
+        final target = patMatch?.group(1)?.toLowerCase();
+        final rows = <List<DbValue>>[];
+        int oid = 16384;
+        for (final t in db.catalog.tables.keys) {
+          if (target == null || t.toLowerCase() == target) {
+            rows.add([DbInt(oid), DbText('public'), DbText(t)]);
+          }
+          oid++;
+        }
+        return QueryResult(
+          columns: ['oid', 'nspname', 'relname'],
+          rows: rows,
+          message: '${rows.length} rows',
+        );
+      }
+      if (lower.contains('c.relkind in')) {
+        final rows = db.catalog.tables.keys
+            .map((t) => <DbValue>[
+                  DbText('public'),
+                  DbText(t),
+                  DbText('table'),
+                  DbText(expectedUsername),
+                ])
+            .toList();
+        return QueryResult(
+          columns: ['Schema', 'Name', 'Type', 'Owner'],
+          rows: rows,
+          message: '${rows.length} rows',
+        );
+      }
+      return null;
+    }
+
+    if (lower.contains('information_schema.columns')) {
+      final rows = <List<DbValue>>[];
+      for (final entry in db.catalog.tables.entries) {
+        final schema = entry.value;
+        for (int i = 0; i < schema.columnNames.length; i++) {
+          final isNotNull =
+              i < schema.columnNotNull.length && schema.columnNotNull[i];
+          rows.add([
+            DbText('public'),
+            DbText(entry.key),
+            DbText(schema.columnNames[i]),
+            DbInt(i + 1),
+            DbText(schema.columnTypes[i].name),
+            DbText(isNotNull ? 'NO' : 'YES'),
+          ]);
+        }
+      }
+      return QueryResult(
+        columns: [
+          'table_schema',
+          'table_name',
+          'column_name',
+          'ordinal_position',
+          'data_type',
+          'is_nullable',
+        ],
+        rows: rows,
+        message: '${rows.length} rows',
+      );
+    }
+
     return null;
   }
 
@@ -1165,17 +1420,20 @@ class _PgConnectionHandler {
       paramDesc.add(_encodeInt32(6 + stmt.paramCount * 4));
       paramDesc.add(_encodeInt16(stmt.paramCount));
       for (int i = 0; i < stmt.paramCount; i++) {
-        final oid = i < stmt.paramOids.length && stmt.paramOids[i] != 0
-            ? stmt.paramOids[i]
-            : 25;
+        final oid = i < stmt.paramOids.length ? stmt.paramOids[i] : 0;
         paramDesc.add(_encodeInt32(oid));
       }
       _safeAdd(paramDesc.takeBytes());
 
-      final noData = BytesBuilder();
-      noData.addByte(110); // 'n' NoData
-      noData.add(_encodeInt32(4));
-      _safeAdd(noData.takeBytes());
+      final desc = _inferResultDescription(stmt.rewrittenSql);
+      if (desc != null && desc.columns.isNotEmpty) {
+        _sendRowDescription(desc.columns, desc.oids);
+      } else {
+        final noData = BytesBuilder();
+        noData.addByte(110); // 'n' NoData
+        noData.add(_encodeInt32(4));
+        _safeAdd(noData.takeBytes());
+      }
       return;
     }
 
@@ -1192,13 +1450,103 @@ class _PgConnectionHandler {
           _inferColumnOids(cached),
           resultFormatCodes: portal.resultFormatCodes,
         );
+        portal.describedRowDesc = true;
       } else {
-        final noData = BytesBuilder();
-        noData.addByte(110); // 'n' NoData
-        noData.add(_encodeInt32(4));
-        _safeAdd(noData.takeBytes());
+        final desc = _inferResultDescription(portal.stmt.rewrittenSql);
+        if (desc != null && desc.columns.isNotEmpty) {
+          _sendRowDescription(
+            desc.columns,
+            desc.oids,
+            resultFormatCodes: portal.resultFormatCodes,
+          );
+          portal.describedRowDesc = true;
+        } else {
+          final noData = BytesBuilder();
+          noData.addByte(110); // 'n' NoData
+          noData.add(_encodeInt32(4));
+          _safeAdd(noData.takeBytes());
+        }
       }
     }
+  }
+
+  ({List<String> columns, List<int> oids})? _inferResultDescription(String sql) {
+    final trimmed = sql.trim();
+    final clean = trimmed.endsWith(';')
+        ? trimmed.substring(0, trimmed.length - 1).trim()
+        : trimmed;
+    final lower = clean.toLowerCase();
+    if (!lower.startsWith('select ') && !lower.startsWith('show ')) {
+      return null;
+    }
+    final compat = _tryHandleDriverCompatQuery(sql);
+    if (compat != null && compat.columns.isNotEmpty) {
+      return (columns: compat.columns, oids: _inferColumnOids(compat));
+    }
+    final selMatch = RegExp(
+      r'^\s*select\s+(.+?)\s+from\s+([a-zA-Z_][a-zA-Z0-9_]*)\b',
+      caseSensitive: false,
+      dotAll: true,
+    ).firstMatch(clean);
+    if (selMatch == null) return null;
+    final tbl = selMatch.group(2)!.toLowerCase();
+    final schema = db.catalog.getTableSchema(tbl);
+    if (schema == null) return null;
+    final projRaw = selMatch.group(1)!.trim();
+    if (projRaw == '*') {
+      return (
+        columns: List<String>.from(schema.columnNames),
+        oids: schema.columnTypes.map(_oidForDataType).toList(),
+      );
+    }
+    final cols = <String>[];
+    final oids = <int>[];
+    for (final part in projRaw.split(',')) {
+      var item = part.trim();
+      String? alias;
+      final asMatch = RegExp(
+        r'^(.+?)\s+as\s+([a-zA-Z_][a-zA-Z0-9_]*)$',
+        caseSensitive: false,
+      ).firstMatch(item);
+      if (asMatch != null) {
+        item = asMatch.group(1)!.trim();
+        alias = asMatch.group(2)!.trim();
+      }
+      final itemLower = item.toLowerCase();
+      if (itemLower.startsWith('count(')) {
+        cols.add(alias ?? item);
+        oids.add(20);
+        continue;
+      }
+      final colName = itemLower.contains('.') ? itemLower.split('.').last : itemLower;
+      final ci = schema.columnNamesLower.indexOf(colName);
+      if (ci != -1 && ci < schema.columnTypes.length) {
+        cols.add(alias ?? schema.columnNames[ci]);
+        oids.add(_oidForDataType(schema.columnTypes[ci]));
+      } else {
+        cols.add(alias ?? item);
+        oids.add(25);
+      }
+    }
+    return cols.isEmpty ? null : (columns: cols, oids: oids);
+  }
+
+  static String _normalizeTxSql(String sql) {
+    final trimmed = sql.trim();
+    final noSemi = trimmed.endsWith(';')
+        ? trimmed.substring(0, trimmed.length - 1).trim()
+        : trimmed;
+    final lower = noSemi.toLowerCase();
+    if (lower == 'begin' || lower == 'begin transaction' || lower == 'begin work') {
+      return 'BEGIN;';
+    }
+    if (lower == 'commit' || lower == 'commit transaction' || lower == 'commit work') {
+      return 'COMMIT;';
+    }
+    if (lower == 'rollback' || lower == 'rollback transaction' || lower == 'rollback work') {
+      return 'ROLLBACK;';
+    }
+    return sql;
   }
 
   Future<void> _handleExecute(List<int> payload) async {
@@ -1243,18 +1591,23 @@ class _PgConnectionHandler {
           final prepared = db.prepare(portal.stmt.rewrittenSql);
           result = prepared.executeSync(mappedParams);
         } else {
-          result = await interpreter.executeScript(portal.stmt.rewrittenSql);
+          result = await interpreter.executeScript(
+            _normalizeTxSql(portal.stmt.rewrittenSql),
+          );
         }
         portal.cachedResult = result;
         portal.rowOffset = 0;
       }
 
-      if (portal.rowOffset == 0 && result.columns.isNotEmpty) {
+      if (!portal.describedRowDesc &&
+          portal.rowOffset == 0 &&
+          result.columns.isNotEmpty) {
         _sendRowDescription(
           result.columns,
           _inferColumnOids(result),
           resultFormatCodes: portal.resultFormatCodes,
         );
+        portal.describedRowDesc = true;
       }
 
       final start = portal.rowOffset;
@@ -1341,7 +1694,7 @@ class _PgConnectionHandler {
                 : (i < resultFormatCodes.length ? resultFormatCodes[i] : 0));
         final bytes = fmt == 1
             ? _encodeBinaryValue(val)
-            : utf8.encode(val.toString());
+            : utf8.encode(val is DbBool ? (val.value ? 't' : 'f') : val.toString());
         msgBuf.add(_encodeInt32(bytes.length));
         msgBuf.add(bytes);
       }
@@ -1354,7 +1707,7 @@ class _PgConnectionHandler {
   Future<void> _handleQuery(String query, {bool sendReady = true}) async {
     try {
       final result = _tryHandleDriverCompatQuery(query) ??
-          await interpreter.executeScript(query);
+          await interpreter.executeScript(_normalizeTxSql(query));
       if (result.columns.isNotEmpty) {
         _sendRowDescription(result.columns, _inferColumnOids(result));
       }
@@ -1400,13 +1753,6 @@ class _PgConnectionHandler {
     if (lower.contains('foreign key')) {
       return '23503'; // foreign_key_violation
     }
-    if (lower.contains('syntax error') ||
-        lower.contains('expected ') ||
-        lower.contains('unexpected token') ||
-        lower.contains('lexer error') ||
-        lower.contains('unsupported statement')) {
-      return '42601'; // syntax_error
-    }
     if (lower.contains('invalid input') ||
         lower.contains('invalid integer') ||
         lower.contains('invalid number') ||
@@ -1414,6 +1760,13 @@ class _PgConnectionHandler {
         lower.contains('type mismatch') ||
         lower.contains('cannot cast')) {
       return '22P02'; // invalid_text_representation
+    }
+    if (lower.contains('syntax error') ||
+        lower.contains('expected ') ||
+        lower.contains('unexpected token') ||
+        lower.contains('lexer error') ||
+        lower.contains('unsupported statement')) {
+      return '42601'; // syntax_error
     }
     if (lower.contains('malformed') ||
         lower.contains('invalid message length') ||
