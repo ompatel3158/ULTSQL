@@ -86,24 +86,69 @@ class AuditLogger {
     ];
   }
 
+  String? _readLastHashFromFile(File file) {
+    try {
+      final len = file.lengthSync();
+      if (len == 0) return null;
+      const tailBytes = 4096;
+      final start = len > tailBytes ? len - tailBytes : 0;
+      final raf = file.openSync(mode: FileMode.read);
+      final Uint8List buf;
+      final int bytesRead;
+      try {
+        raf.setPositionSync(start);
+        final toRead = len - start;
+        buf = Uint8List(toRead);
+        bytesRead = raf.readIntoSync(buf);
+        if (bytesRead <= 0) return null;
+      } finally {
+        raf.closeSync();
+      }
+      final tail = utf8.decode(Uint8List.sublistView(buf, 0, bytesRead), allowMalformed: true);
+      final lines = tail.split('\n');
+      final firstComplete = start > 0 ? 1 : 0;
+      for (int i = lines.length - 1; i >= firstComplete; i--) {
+        final line = lines[i].trim();
+        if (line.isEmpty) continue;
+        final m = _hashPattern.firstMatch(line);
+        if (m != null) return m.group(1)!;
+        break;
+      }
+      if (start == 0) return null;
+      // Fallback for unusually long (>4 KB) final log lines
+      final allLines = file.readAsLinesSync();
+      for (int i = allLines.length - 1; i >= 0; i--) {
+        final line = allLines[i].trim();
+        if (line.isEmpty) continue;
+        final m = _hashPattern.firstMatch(line);
+        if (m != null) return m.group(1)!;
+        break;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   void _ensureLastHashLoaded() {
     if (_hashLoaded) return;
     _hashLoaded = true;
     if (dbPath == ':memory:' || identical(0, 0.0)) return;
     try {
-      // Check newest-to-oldest (audit.log, then audit.log.1, audit.log.2, ...).
+      final active = File('$dbPath/audit.log');
+      if (active.existsSync()) {
+        final h = _readLastHashFromFile(active);
+        if (h != null) {
+          _lastHash = h;
+          return;
+        }
+      }
+      // Check rotated files newest-to-oldest when active audit.log is absent or empty.
       final files = _orderedAuditFiles(dbPath).reversed;
       for (final file in files) {
-        final lines = file.readAsLinesSync();
-        for (int i = lines.length - 1; i >= 0; i--) {
-          final line = lines[i].trim();
-          if (line.isEmpty) continue;
-          final m = _hashPattern.firstMatch(line);
-          if (m != null) {
-            _lastHash = m.group(1)!;
-            return;
-          }
-          break;
+        if (file.uri.pathSegments.last == 'audit.log') continue;
+        final h = _readLastHashFromFile(file);
+        if (h != null) {
+          _lastHash = h;
+          return;
         }
       }
     } catch (_) {}

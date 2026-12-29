@@ -1550,6 +1550,54 @@ class GroupByNode extends PlanNode {
             if (!txManager.isVisible(xmin, xmax, currentTxId, activeTxIds)) continue;
           }
 
+          if (bytes[recOffset + 12] == RecordSerializer.compactMagic) {
+            final cCount = bytes[recOffset + 13];
+            if (groupColIdx >= cCount) continue;
+            final typesStart = recOffset + 14;
+            final payloadStart = typesStart + cCount;
+            int gOff = payloadStart;
+            for (int k = 0; k < groupColIdx; k++) {
+              gOff += RecordSerializer.compactSerialLen[bytes[typesStart + k]];
+            }
+            final gv = RecordSerializer.readCompactInt(
+              data,
+              bytes,
+              bytes[typesStart + groupColIdx],
+              gOff,
+            );
+            if (gv == null || gv < 0 || gv >= maxFastKey) continue;
+            if (present[gv] == 0) {
+              present[gv] = 1;
+              keyList.add(gv);
+            }
+            countArr1[gv]++;
+            if (valColIdx < cCount) {
+              int vOff;
+              if (valColIdx >= groupColIdx) {
+                vOff = gOff;
+                for (int k = groupColIdx; k < valColIdx; k++) {
+                  vOff += RecordSerializer.compactSerialLen[bytes[typesStart + k]];
+                }
+              } else {
+                vOff = payloadStart;
+                for (int k = 0; k < valColIdx; k++) {
+                  vOff += RecordSerializer.compactSerialLen[bytes[typesStart + k]];
+                }
+              }
+              final nv = RecordSerializer.readCompactNumeric(
+                data,
+                bytes,
+                bytes[typesStart + valColIdx],
+                vOff,
+              );
+              if (nv != null) {
+                sumArr2[gv] += nv;
+                countArr2[gv]++;
+              }
+            }
+            continue;
+          }
+
           final gStart = data.getUint16(recOffset + gOffsetInRec);
           final gEnd = hasNextGCol
               ? data.getUint16(recOffset + gNextOffsetInRec)
@@ -1664,32 +1712,47 @@ class GroupByNode extends PlanNode {
         if (!isVisible) continue;
 
         final rowStart = recOffset + 12;
-        final colCount = data.getUint16(rowStart);
+        final bytes = page.data;
+        final isCompact = bytes[rowStart] == RecordSerializer.compactMagic;
+        final colCount = isCompact ? bytes[rowStart + 1] : data.getUint16(rowStart);
         if (groupColIdx >= colCount) continue;
 
-        final gStartOffset = data.getUint16(rowStart + 2 + groupColIdx * 2);
-        final gEndOffset = (groupColIdx + 1 < colCount)
-            ? data.getUint16(rowStart + 2 + (groupColIdx + 1) * 2)
-            : (recLen - 12);
-        final gLen = gEndOffset - gStartOffset;
-        if (gLen <= 1) continue;
-
-        final absGOffset = rowStart + gStartOffset;
-        if (data.getUint8(absGOffset) != 1) continue;
-
-        final valLen = gLen - 1;
-        final valOffset = absGOffset + 1;
         final int key;
-        if (valLen == 1) {
-          key = data.getInt8(valOffset);
-        } else if (valLen == 2) {
-          key = data.getInt16(valOffset);
-        } else if (valLen == 4) {
-          key = data.getInt32(valOffset);
-        } else if (valLen == 8) {
-          key = data.getInt64(valOffset);
+        if (isCompact) {
+          final typesStart = rowStart + 2;
+          final payloadStart = typesStart + colCount;
+          final gSerial = bytes[typesStart + groupColIdx];
+          int gOff = payloadStart;
+          for (int k = 0; k < groupColIdx; k++) {
+            gOff += RecordSerializer.compactSerialLen[bytes[typesStart + k]];
+          }
+          final gv = RecordSerializer.readCompactInt(data, bytes, gSerial, gOff);
+          if (gv == null) continue;
+          key = gv;
         } else {
-          continue;
+          final gStartOffset = data.getUint16(rowStart + 2 + groupColIdx * 2);
+          final gEndOffset = (groupColIdx + 1 < colCount)
+              ? data.getUint16(rowStart + 2 + (groupColIdx + 1) * 2)
+              : (recLen - 12);
+          final gLen = gEndOffset - gStartOffset;
+          if (gLen <= 1) continue;
+
+          final absGOffset = rowStart + gStartOffset;
+          if (data.getUint8(absGOffset) != 1) continue;
+
+          final valLen = gLen - 1;
+          final valOffset = absGOffset + 1;
+          if (valLen == 1) {
+            key = data.getInt8(valOffset);
+          } else if (valLen == 2) {
+            key = data.getInt16(valOffset);
+          } else if (valLen == 4) {
+            key = data.getInt32(valOffset);
+          } else if (valLen == 8) {
+            key = data.getInt64(valOffset);
+          } else {
+            continue;
+          }
         }
 
         if (key < 0 || key >= maxFastKey) continue;
@@ -1708,28 +1771,44 @@ class GroupByNode extends PlanNode {
           } else {
             final colIdx = aggColIdxs[i];
             if (colIdx >= colCount) continue;
-            final cStart = data.getUint16(rowStart + 2 + colIdx * 2);
-            final cEnd = (colIdx + 1 < colCount)
-                ? data.getUint16(rowStart + 2 + (colIdx + 1) * 2)
-                : (recLen - 12);
-            final cLen = cEnd - cStart;
-            if (cLen <= 1) continue;
-
-            final absCOffset = rowStart + cStart;
-            final typeCode = data.getUint8(absCOffset);
             double numericVal = 0.0;
-            if (typeCode == 1) {
-              final cValLen = cLen - 1;
-              final cValOffset = absCOffset + 1;
-              if (cValLen == 1) numericVal = data.getInt8(cValOffset).toDouble();
-              else if (cValLen == 2) numericVal = data.getInt16(cValOffset).toDouble();
-              else if (cValLen == 4) numericVal = data.getInt32(cValOffset).toDouble();
-              else if (cValLen == 8) numericVal = data.getInt64(cValOffset).toDouble();
-              else continue;
-            } else if (typeCode == 2 && cLen >= 9) {
-              numericVal = data.getFloat64(absCOffset + 1);
+            if (isCompact) {
+              final typesStart = rowStart + 2;
+              int cOff = typesStart + colCount;
+              for (int k = 0; k < colIdx; k++) {
+                cOff += RecordSerializer.compactSerialLen[bytes[typesStart + k]];
+              }
+              final nv = RecordSerializer.readCompactNumeric(
+                data,
+                bytes,
+                bytes[typesStart + colIdx],
+                cOff,
+              );
+              if (nv == null) continue;
+              numericVal = nv;
             } else {
-              continue;
+              final cStart = data.getUint16(rowStart + 2 + colIdx * 2);
+              final cEnd = (colIdx + 1 < colCount)
+                  ? data.getUint16(rowStart + 2 + (colIdx + 1) * 2)
+                  : (recLen - 12);
+              final cLen = cEnd - cStart;
+              if (cLen <= 1) continue;
+
+              final absCOffset = rowStart + cStart;
+              final typeCode = data.getUint8(absCOffset);
+              if (typeCode == 1) {
+                final cValLen = cLen - 1;
+                final cValOffset = absCOffset + 1;
+                if (cValLen == 1) numericVal = data.getInt8(cValOffset).toDouble();
+                else if (cValLen == 2) numericVal = data.getInt16(cValOffset).toDouble();
+                else if (cValLen == 4) numericVal = data.getInt32(cValOffset).toDouble();
+                else if (cValLen == 8) numericVal = data.getInt64(cValOffset).toDouble();
+                else continue;
+              } else if (typeCode == 2 && cLen >= 9) {
+                numericVal = data.getFloat64(absCOffset + 1);
+              } else {
+                continue;
+              }
             }
 
             if (type == 2) {
@@ -1782,13 +1861,10 @@ class GroupByNode extends PlanNode {
   }
 
   bool _tryFastDirectIndexAggregate() {
-    var actualScan = child;
-    if (actualScan is FilterNode) {
-      actualScan = actualScan.child;
-    }
-    if (actualScan is! IndexScanNode) return false;
+    // Never unwrap FilterNode: skipping residual WHERE predicates or RLS policies yields wrong aggregates.
+    if (child is! IndexScanNode) return false;
     if (havingCondition != null) return false;
-    final indexScan = actualScan;
+    final indexScan = child as IndexScanNode;
     if (indexScan.asOfTxId != null) return false;
     if (groupByExpr is! LiteralExpr) return false;
 
@@ -1877,6 +1953,7 @@ class GroupByNode extends PlanNode {
 
     if (len == 2 && aggTypes[0] == 1 && aggTypes[1] == 4 && indexScan.index.keyColumns == 1) {
       final btree = indexScan.index;
+      final isCompact = btree.isCompact;
       final idxPager = btree.pager;
       final low = indexScan.low;
       final high = indexScan.high;
@@ -1884,9 +1961,36 @@ class GroupByNode extends PlanNode {
       final bool hasHigh = high != null && high.isNotEmpty;
       final double? lowVal = hasLow ? low[0] : null;
       final double? highVal = hasHigh ? high[0] : null;
-      final pIdOffset = btree.pageIdOffset;
+      final int? lowInt = (isCompact && lowVal != null)
+          ? (lowVal.isNaN || lowVal > 2147483647.0
+              ? 2147483647
+              : (lowVal <= -2147483648.0 ? -2147483648 : lowVal.ceil()))
+          : null;
+      final int? highInt = (isCompact && highVal != null)
+          ? (highVal.isNaN || highVal < -2147483648.0
+              ? -2147483648
+              : (highVal >= 2147483647.0 ? 2147483647 : highVal.floor()))
+          : null;
+      if ((lowVal != null && lowVal.isNaN) ||
+          (highVal != null && highVal.isNaN)) {
+        _aggregatedRows = [
+          <String, DbValue>{aliases[0]: DbInt(0), aliases[1]: DbNull()},
+        ];
+        return true;
+      }
+      final bool emptyCompact = isCompact &&
+          ((lowVal != null && lowVal > 2147483647.0) ||
+              (highVal != null && highVal < -2147483648.0) ||
+              (lowInt != null && highInt != null && lowInt > highInt));
+      if (emptyCompact) {
+        _aggregatedRows = [
+          <String, DbValue>{aliases[0]: DbInt(0), aliases[1]: DbNull()},
+        ];
+        return true;
+      }
+      final pIdOffset = isCompact ? BTreeIndex.compactPtrOffset : btree.pageIdOffset;
       final sIdOffset = btree.slotIdOffset;
-      final siblingOffset = btree.siblingOffset;
+      final siblingOffset = isCompact ? BTreeIndex.compactSiblingOffset : btree.siblingOffset;
 
       int currentLeafId = 0;
       if (!hasLow) {
@@ -1918,19 +2022,37 @@ class GroupByNode extends PlanNode {
         int startIdx = 0;
         if (isFirstPage) {
           isFirstPage = false;
-          if (lowVal != null) {
+          if (isCompact && lowInt != null) {
             int l = 0, r = keyCount - 1;
             while (l <= r) {
               final mid = (l + r) >> 1;
-              if (leafBd.getFloat64(4 + mid * 8) >= lowVal) {
+              if (leafBd.getInt32(4 + mid * 4) >= lowInt) {
                 startIdx = mid;
                 r = mid - 1;
               } else {
                 l = mid + 1;
               }
             }
-            if (l > keyCount - 1 && startIdx == 0 && keyCount > 0 && leafBd.getFloat64(4 + (keyCount - 1) * 8) < lowVal) {
+            if (l > keyCount - 1 && startIdx == 0 && keyCount > 0 && leafBd.getInt32(4 + (keyCount - 1) * 4) < lowInt) {
               startIdx = keyCount;
+            }
+          } else if (lowVal != null) {
+            int l = 0, r = keyCount - 1;
+            while (l <= r) {
+              final mid = (l + r) >> 1;
+              final midVal = leafBd.getFloat64(4 + mid * 8);
+              if (midVal.isNaN || midVal >= lowVal) {
+                startIdx = mid;
+                r = mid - 1;
+              } else {
+                l = mid + 1;
+              }
+            }
+            if (l > keyCount - 1 && startIdx == 0 && keyCount > 0) {
+              final lastVal = leafBd.getFloat64(4 + (keyCount - 1) * 8);
+              if (!lastVal.isNaN && lastVal < lowVal) {
+                startIdx = keyCount;
+              }
             }
           }
         }
@@ -1938,16 +2060,16 @@ class GroupByNode extends PlanNode {
         if (startIdx < keyCount) {
           int endIdx = keyCount;
           bool reachedEnd = false;
-          if (highVal != null) {
-            if (leafBd.getFloat64(4 + startIdx * 8) > highVal) {
+          if (isCompact && highInt != null) {
+            if (leafBd.getInt32(4 + startIdx * 4) > highInt) {
               break;
             }
-            if (leafBd.getFloat64(4 + (keyCount - 1) * 8) > highVal) {
+            if (leafBd.getInt32(4 + (keyCount - 1) * 4) > highInt) {
               reachedEnd = true;
               int l = startIdx, r = keyCount - 1;
               while (l <= r) {
                 final mid = (l + r) >> 1;
-                if (leafBd.getFloat64(4 + mid * 8) <= highVal) {
+                if (leafBd.getInt32(4 + mid * 4) <= highInt) {
                   l = mid + 1;
                 } else {
                   endIdx = mid;
@@ -1955,11 +2077,46 @@ class GroupByNode extends PlanNode {
                 }
               }
             }
+          } else if (highVal != null) {
+            final firstVal = leafBd.getFloat64(4 + startIdx * 8);
+            if (firstVal.isNaN || firstVal > highVal) {
+              break;
+            }
+            final lastVal = leafBd.getFloat64(4 + (keyCount - 1) * 8);
+            if (lastVal.isNaN || lastVal > highVal) {
+              reachedEnd = true;
+              int l = startIdx, r = keyCount - 1;
+              while (l <= r) {
+                final mid = (l + r) >> 1;
+                final mv = leafBd.getFloat64(4 + mid * 8);
+                if (!mv.isNaN && mv <= highVal) {
+                  l = mid + 1;
+                } else {
+                  endIdx = mid;
+                  r = mid - 1;
+                }
+              }
+            }
+          } else if (lowVal != null &&
+              leafBd.getFloat64(4 + (keyCount - 1) * 8).isNaN) {
+            while (endIdx > startIdx &&
+                leafBd.getFloat64(4 + (endIdx - 1) * 8).isNaN) {
+              endIdx--;
+              reachedEnd = true;
+            }
           }
 
           for (int i = startIdx; i < endIdx; i++) {
-            final pageId = leafBd.getInt32(pIdOffset + i * 4);
-            final slotId = leafBd.getUint16(sIdOffset + i * 2);
+            final int pageId;
+            final int slotId;
+            if (isCompact) {
+              final packed = leafBd.getUint32(pIdOffset + i * 4);
+              pageId = packed >>> BTreeIndex.compactSlotBits;
+              slotId = packed & BTreeIndex.compactSlotMask;
+            } else {
+              pageId = leafBd.getInt32(pIdOffset + i * 4);
+              slotId = leafBd.getUint16(sIdOffset + i * 2);
+            }
 
             if (pageId != lastPageId) {
               lastPageId = pageId;
@@ -1986,23 +2143,44 @@ class GroupByNode extends PlanNode {
             countAll++;
 
             final rowStart = recOffset + 12;
-            final cStart = data.getUint16(rowStart + colHeaderOffset);
-            final absCOffset = rowStart + cStart;
-            final typeCode = bytes[absCOffset];
-            if (typeCode == 2) {
-              sumVal += data.getFloat64(absCOffset + 1);
-              countVal++;
-            } else if (typeCode == 1) {
-              final cLen = (colIdx + 1 < data.getUint16(rowStart))
-                  ? data.getUint16(rowStart + 2 + (colIdx + 1) * 2) - cStart
-                  : (recLen - 12 - cStart);
-              final cValLen = cLen - 1;
-              final cValOffset = absCOffset + 1;
-              if (cValLen == 1) sumVal += data.getInt8(cValOffset);
-              else if (cValLen == 2) sumVal += data.getInt16(cValOffset);
-              else if (cValLen == 4) sumVal += data.getInt32(cValOffset);
-              else if (cValLen == 8) sumVal += data.getInt64(cValOffset);
-              countVal++;
+            if (bytes[rowStart] == RecordSerializer.compactMagic) {
+              final cCount = bytes[rowStart + 1];
+              if (colIdx < cCount) {
+                final typesStart = rowStart + 2;
+                int cOff = typesStart + cCount;
+                for (int k = 0; k < colIdx; k++) {
+                  cOff += RecordSerializer.compactSerialLen[bytes[typesStart + k]];
+                }
+                final nv = RecordSerializer.readCompactNumeric(
+                  data,
+                  bytes,
+                  bytes[typesStart + colIdx],
+                  cOff,
+                );
+                if (nv != null) {
+                  sumVal += nv;
+                  countVal++;
+                }
+              }
+            } else {
+              final cStart = data.getUint16(rowStart + colHeaderOffset);
+              final absCOffset = rowStart + cStart;
+              final typeCode = bytes[absCOffset];
+              if (typeCode == 2) {
+                sumVal += data.getFloat64(absCOffset + 1);
+                countVal++;
+              } else if (typeCode == 1) {
+                final cLen = (colIdx + 1 < data.getUint16(rowStart))
+                    ? data.getUint16(rowStart + 2 + (colIdx + 1) * 2) - cStart
+                    : (recLen - 12 - cStart);
+                final cValLen = cLen - 1;
+                final cValOffset = absCOffset + 1;
+                if (cValLen == 1) sumVal += data.getInt8(cValOffset);
+                else if (cValLen == 2) sumVal += data.getInt16(cValOffset);
+                else if (cValLen == 4) sumVal += data.getInt32(cValOffset);
+                else if (cValLen == 8) sumVal += data.getInt64(cValOffset);
+                countVal++;
+              }
             }
           }
 
@@ -2053,7 +2231,9 @@ class GroupByNode extends PlanNode {
       if (!isVisible) continue;
 
       final rowStart = recOffset + 12;
-      final colCount = data.getUint16(rowStart);
+      final bytes = page.data;
+      final isCompact = bytes[rowStart] == RecordSerializer.compactMagic;
+      final colCount = isCompact ? bytes[rowStart + 1] : data.getUint16(rowStart);
 
       for (int i = 0; i < len; i++) {
         final type = aggTypes[i];
@@ -2062,28 +2242,44 @@ class GroupByNode extends PlanNode {
         } else {
           final colIdx = aggColIdxs[i];
           if (colIdx >= colCount) continue;
-          final cStart = data.getUint16(rowStart + 2 + colIdx * 2);
-          final cEnd = (colIdx + 1 < colCount)
-              ? data.getUint16(rowStart + 2 + (colIdx + 1) * 2)
-              : (recLen - 12);
-          final cLen = cEnd - cStart;
-          if (cLen <= 1) continue;
-
-          final absCOffset = rowStart + cStart;
-          final typeCode = data.getUint8(absCOffset);
           double numericVal = 0.0;
-          if (typeCode == 1) {
-            final cValLen = cLen - 1;
-            final cValOffset = absCOffset + 1;
-            if (cValLen == 1) numericVal = data.getInt8(cValOffset).toDouble();
-            else if (cValLen == 2) numericVal = data.getInt16(cValOffset).toDouble();
-            else if (cValLen == 4) numericVal = data.getInt32(cValOffset).toDouble();
-            else if (cValLen == 8) numericVal = data.getInt64(cValOffset).toDouble();
-            else continue;
-          } else if (typeCode == 2 && cLen >= 9) {
-            numericVal = data.getFloat64(absCOffset + 1);
+          if (isCompact) {
+            final typesStart = rowStart + 2;
+            int cOff = typesStart + colCount;
+            for (int k = 0; k < colIdx; k++) {
+              cOff += RecordSerializer.compactSerialLen[bytes[typesStart + k]];
+            }
+            final nv = RecordSerializer.readCompactNumeric(
+              data,
+              bytes,
+              bytes[typesStart + colIdx],
+              cOff,
+            );
+            if (nv == null) continue;
+            numericVal = nv;
           } else {
-            continue;
+            final cStart = data.getUint16(rowStart + 2 + colIdx * 2);
+            final cEnd = (colIdx + 1 < colCount)
+                ? data.getUint16(rowStart + 2 + (colIdx + 1) * 2)
+                : (recLen - 12);
+            final cLen = cEnd - cStart;
+            if (cLen <= 1) continue;
+
+            final absCOffset = rowStart + cStart;
+            final typeCode = data.getUint8(absCOffset);
+            if (typeCode == 1) {
+              final cValLen = cLen - 1;
+              final cValOffset = absCOffset + 1;
+              if (cValLen == 1) numericVal = data.getInt8(cValOffset).toDouble();
+              else if (cValLen == 2) numericVal = data.getInt16(cValOffset).toDouble();
+              else if (cValLen == 4) numericVal = data.getInt32(cValOffset).toDouble();
+              else if (cValLen == 8) numericVal = data.getInt64(cValOffset).toDouble();
+              else continue;
+            } else if (typeCode == 2 && cLen >= 9) {
+              numericVal = data.getFloat64(absCOffset + 1);
+            } else {
+              continue;
+            }
           }
 
           if (type == 2) {
@@ -2709,6 +2905,15 @@ class HashJoinNode extends PlanNode {
   late final JitClosure _jitRightKey;
 
   final Map<Object, List<Map<String, DbValue>>> _hashTable = {};
+  bool _intMode = false;
+  int _intMask = 0;
+  Int64List _intKeys = Int64List(0);
+  Int32List _intRowIdx = Int32List(0);
+  Int32List _intHead = Int32List(0);
+  Int32List _intNext = Int32List(0);
+  int _intMatchIdx = -1;
+  Map<String, int>? _cachedLeftKeyToIndex;
+  int _leftColIdx = -1;
   Map<String, DbValue>? _currentLeftRow;
   List<Map<String, DbValue>>? _currentMatches;
   int _matchIdx = 0;
@@ -2734,17 +2939,45 @@ class HashJoinNode extends PlanNode {
     _jitRightKey = JitCompiler.compile(VariableExpr([rightJoinCol]));
   }
 
+  @pragma('vm:prefer-inline')
+  static bool _fitsInt64(double d) =>
+      d.isFinite &&
+      d == d.truncateToDouble() &&
+      d >= -9223372036854775808.0 &&
+      d < 9223372036854775808.0;
+
   static Object? _joinKey(DbValue val) {
     if (val is DbNull) return null;
     if (val is DbBool) return val.value;
     if (val is DbInt) return val.value;
     if (val is DbDouble) {
       final d = val.value;
-      if (d.isFinite && d == d.truncateToDouble()) return d.toInt();
+      if (_fitsInt64(d)) return d.toInt();
       return d;
     }
     if (val is DbText) return val.value;
     return val.toString();
+  }
+
+  @pragma('vm:prefer-inline')
+  static int? _intJoinKey(DbValue val) {
+    if (val is DbInt) return val.value;
+    if (val is DbDouble) {
+      final d = val.value;
+      if (_fitsInt64(d)) return d.toInt();
+    }
+    return null;
+  }
+
+  @pragma('vm:prefer-inline')
+  static int _mixIntHash(int k) {
+    var x = identical(0, 0.0) ? (k & 0xffffffff) : ((k ^ (k >>> 32)) & 0xffffffff);
+    x = (x + 0x7ed55d16 + (x << 12)) & 0xffffffff;
+    x = (x ^ 0xc761c23c ^ (x >>> 19)) & 0xffffffff;
+    x = (x + 0x165667b1 + (x << 5)) & 0xffffffff;
+    x = (x + 0xd3a2646c ^ (x << 9)) & 0xffffffff;
+    x = (x + 0xfd7046c5 + (x << 3)) & 0xffffffff;
+    return (x ^ 0xb55a4f09 ^ (x >>> 16)) & 0xffffffff;
   }
 
   DbValue _evalJoinKey(Map<String, DbValue> row, String col, JitClosure jit) {
@@ -2786,30 +3019,101 @@ class HashJoinNode extends PlanNode {
     _currentLeftRow = null;
     _currentMatches = null;
     _matchIdx = 0;
+    _intMode = false;
+    _intMatchIdx = -1;
+    _cachedLeftKeyToIndex = null;
+    _leftColIdx = -1;
     _unmatchedRightIterator = null;
     _cachedRightNullRow = null;
     _cachedLeftNullRow = null;
 
-    // Load right relation and build hash table in memory synchronously
+    // Load right relation; use flat Int64 open-addressing table when all non-null join keys are ints.
+    final trackRight = isRightJoin || isFullJoin;
+    bool allInts = true;
+    final rightIntKeys = <int>[];
+    final rightIntRowIndices = <int>[];
+    final rightKeyRows = <Map<String, DbValue>>[];
     while (true) {
       final rightRow = right.next();
       if (rightRow == null) break;
 
       final rightRowCopy = Map<String, DbValue>.of(rightRow);
       final keyVal = _evalJoinKey(rightRowCopy, rightJoinCol, _jitRightKey);
-      final key = _joinKey(keyVal);
-      if (key != null) {
-        _hashTable.putIfAbsent(key, () => []).add(rightRowCopy);
-      }
-      if (isRightJoin || isFullJoin) {
+      int rowIdx = -1;
+      if (trackRight) {
+        rowIdx = _allRightRows.length;
         _allRightRows.add(rightRowCopy);
       }
+      if (keyVal is! DbNull) {
+        if (allInts) {
+          final ik = _intJoinKey(keyVal);
+          if (ik != null) {
+            if (!trackRight) {
+              rowIdx = rightKeyRows.length;
+              rightKeyRows.add(rightRowCopy);
+            }
+            rightIntKeys.add(ik);
+            rightIntRowIndices.add(rowIdx);
+          } else {
+            allInts = false;
+            for (int i = 0; i < rightIntKeys.length; i++) {
+              final r = trackRight
+                  ? _allRightRows[rightIntRowIndices[i]]
+                  : rightKeyRows[rightIntRowIndices[i]];
+              _hashTable.putIfAbsent(rightIntKeys[i], () => []).add(r);
+            }
+            rightIntKeys.clear();
+            rightIntRowIndices.clear();
+            rightKeyRows.clear();
+            final key = _joinKey(keyVal);
+            if (key != null) {
+              _hashTable.putIfAbsent(key, () => []).add(rightRowCopy);
+            }
+          }
+        } else {
+          final key = _joinKey(keyVal);
+          if (key != null) {
+            _hashTable.putIfAbsent(key, () => []).add(rightRowCopy);
+          }
+        }
+      }
+    }
+
+    if (allInts && rightIntKeys.isNotEmpty) {
+      final n = rightIntKeys.length;
+      int cap = 16;
+      while (cap < (n << 1)) {
+        cap <<= 1;
+      }
+      _intMask = cap - 1;
+      _intHead = Int32List(cap)..fillRange(0, cap, -1);
+      _intKeys = Int64List(n);
+      _intRowIdx = Int32List(n);
+      _intNext = Int32List(n);
+      if (!trackRight) {
+        _allRightRows.addAll(rightKeyRows);
+      }
+      final mask = _intMask;
+      final head = _intHead;
+      final keys = _intKeys;
+      final rowIdxArr = _intRowIdx;
+      final next = _intNext;
+      for (int i = n - 1; i >= 0; i--) {
+        final k = rightIntKeys[i];
+        keys[i] = k;
+        rowIdxArr[i] = rightIntRowIndices[i];
+        final slot = _mixIntHash(k) & mask;
+        next[i] = head[slot];
+        head[slot] = i;
+      }
+      _intMode = true;
     }
   }
 
   final _JoinedRowView _volatileView = _JoinedRowView();
 
   Map<String, DbValue>? _nextInternal(bool volatile) {
+    final trackRight = isRightJoin || isFullJoin;
     while (true) {
       // 1. If we are currently streaming unmatched right rows:
       if (_unmatchedRightIterator != null) {
@@ -2828,9 +3132,26 @@ class HashJoinNode extends PlanNode {
       }
 
       // 2. If we are currently streaming matches for a left row:
-      if (_currentMatches != null && _matchIdx < _currentMatches!.length) {
+      if (_intMode) {
+        if (_intMatchIdx != -1) {
+          final targetKey = _intKeys[_intMatchIdx];
+          final rightRow = _allRightRows[_intRowIdx[_intMatchIdx]];
+          int nxt = _intNext[_intMatchIdx];
+          while (nxt != -1 && _intKeys[nxt] != targetKey) {
+            nxt = _intNext[nxt];
+          }
+          _intMatchIdx = nxt;
+          if (trackRight) _seenRightRows.add(rightRow);
+          if (volatile) {
+            return _volatileView
+              ..left = _currentLeftRow!
+              ..right = rightRow;
+          }
+          return Map<String, DbValue>.of(_currentLeftRow!)..addAll(rightRow);
+        }
+      } else if (_currentMatches != null && _matchIdx < _currentMatches!.length) {
         final rightRow = _currentMatches![_matchIdx++];
-        if (isRightJoin || isFullJoin) {
+        if (trackRight) {
           _seenRightRows.add(rightRow);
         }
         if (volatile) {
@@ -2842,37 +3163,81 @@ class HashJoinNode extends PlanNode {
       }
 
       // 3. Read next left row
-      _currentLeftRow = left.next();
-      if (_currentLeftRow == null) {
-        // Left relation is exhausted.
-        // If this is a RIGHT or FULL join, we must now stream the unmatched right rows!
-        if (isRightJoin || isFullJoin) {
+      final leftRow = left.next();
+      _currentLeftRow = leftRow;
+      if (leftRow == null) {
+        if (trackRight) {
           final unmatched = _allRightRows
               .where((r) => !_seenRightRows.contains(r))
               .toList();
           _unmatchedRightIterator = unmatched.iterator;
-          continue; // Loop again to process the iterator
+          continue;
         }
         return null;
       }
 
-      final keyVal = _evalJoinKey(_currentLeftRow!, leftJoinCol, _jitLeftKey);
-      final key = _joinKey(keyVal);
-      final matches = key != null ? _hashTable[key] : null;
-
-      if (matches != null) {
-        _currentMatches = matches;
-        _matchIdx = 0;
+      final DbValue keyVal;
+      if (leftRow is RowMap) {
+        if (!identical(leftRow.keyToIndex, _cachedLeftKeyToIndex)) {
+          _cachedLeftKeyToIndex = leftRow.keyToIndex;
+          _leftColIdx = leftRow.keyToIndex[leftJoinCol] ?? -1;
+        }
+        keyVal = _leftColIdx >= 0
+            ? leftRow.values[_leftColIdx]
+            : _evalJoinKey(leftRow, leftJoinCol, _jitLeftKey);
       } else {
-        _currentMatches = null;
+        keyVal = _evalJoinKey(leftRow, leftJoinCol, _jitLeftKey);
+      }
+
+      if (_intMode) {
+        final ik = _intJoinKey(keyVal);
+        if (ik != null) {
+          int idx = _intHead[_mixIntHash(ik) & _intMask];
+          while (idx != -1 && _intKeys[idx] != ik) {
+            idx = _intNext[idx];
+          }
+          if (idx != -1) {
+            final rightRow = _allRightRows[_intRowIdx[idx]];
+            int nxt = _intNext[idx];
+            while (nxt != -1 && _intKeys[nxt] != ik) {
+              nxt = _intNext[nxt];
+            }
+            _intMatchIdx = nxt;
+            if (trackRight) _seenRightRows.add(rightRow);
+            if (volatile) {
+              return _volatileView
+                ..left = leftRow
+                ..right = rightRow;
+            }
+            return Map<String, DbValue>.of(leftRow)..addAll(rightRow);
+          }
+        }
         if (isLeftJoin || isFullJoin) {
           final nullRow = _createNullRow();
           if (volatile) {
             return _volatileView
-              ..left = _currentLeftRow!
+              ..left = leftRow
               ..right = nullRow;
           }
-          return Map<String, DbValue>.of(_currentLeftRow!)..addAll(nullRow);
+          return Map<String, DbValue>.of(leftRow)..addAll(nullRow);
+        }
+      } else {
+        final key = _joinKey(keyVal);
+        final matches = key != null ? _hashTable[key] : null;
+        if (matches != null) {
+          _currentMatches = matches;
+          _matchIdx = 0;
+        } else {
+          _currentMatches = null;
+          if (isLeftJoin || isFullJoin) {
+            final nullRow = _createNullRow();
+            if (volatile) {
+              return _volatileView
+                ..left = leftRow
+                ..right = nullRow;
+            }
+            return Map<String, DbValue>.of(leftRow)..addAll(nullRow);
+          }
         }
       }
     }

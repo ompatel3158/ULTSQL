@@ -2261,6 +2261,7 @@ class Interpreter {
   final Map<String, ColumnTableFile> _colTableCache = {};
   final Map<String, bool> _indexExistsCache = {};
   final Map<IndexSchema, int> _indexColIdxCache = {};
+  final Map<IndexSchema, List<int>> _indexColIndicesCache = {};
   final Map<IndexSchema, String> _indexFileNameCache = {};
   final Map<String, HnswIndex> _hnswCache = {};
   final Set<String> _dirtyHnswIndexes = {};
@@ -2281,6 +2282,8 @@ class Interpreter {
   static Int32List _sharedOutPages = Int32List(32768);
   static Int32List _sharedOutSlots = Int32List(32768);
   static Int32List _sharedCounts = Int32List(65538);
+  static Uint8List _sharedCountReadBuffer = Uint8List(256 * 4096);
+  static ByteData _sharedCountReadByteData = ByteData.sublistView(_sharedCountReadBuffer);
 
   bool _isTableReferencedByAnyForeignKey(String parentTableName) {
     final parentLower = parentTableName.toLowerCase();
@@ -4006,6 +4009,7 @@ END;
     _colTableCache.clear();
     _indexExistsCache.clear();
     _indexColIdxCache.clear();
+    _indexColIndicesCache.clear();
     _indexFileNameCache.clear();
     _insertSchemaCache.clear();
     _insertClosuresCache.clear();
@@ -4206,17 +4210,21 @@ END;
 
     if (colMap == null) {
       // Turbo Bulk Fast Path: Direct zero-heap-allocation slotted-page writing
-      final pointers = rowTable.turboInsertBatchSync(
+      final outPageIds = needsPointers ? Int32List(rows.length) : null;
+      final outSlotIds = needsPointers ? Int32List(rows.length) : null;
+      rowTable.turboInsertBatchSync(
         rows,
         colTypes,
         xmin: currentTxId,
         generatePointers: needsPointers,
+        outPageIds: outPageIds,
+        outSlotIds: outSlotIds,
       );
 
       final stats = db.catalog.getOrCreateStats(tName);
       stats.rowCount += rows.length;
 
-      if (needsPointers && pointers != null) {
+      if (needsPointers && outPageIds != null && outSlotIds != null) {
         final preparedIndexes = <({String indexName, String columnName, List<int> colIndexes, BTreeIndex btree})>[];
         for (int i = 0; i < tableIndexes.length; i++) {
           final idx = tableIndexes[i];
@@ -4271,8 +4279,8 @@ END;
                 }
                 prevKey = dKey;
                 keysList[validCount] = dKey;
-                pageIds[validCount] = pointers[r].pageId;
-                slotIds[validCount] = pointers[r].slotId;
+                pageIds[validCount] = outPageIds[r];
+                slotIds[validCount] = outSlotIds[r];
                 validCount++;
               }
             }
@@ -4382,7 +4390,6 @@ END;
           final compositeKey = List<double>.filled(pIdx.colIndexes.length, 0.0);
           for (int r = 0; r < rows.length; r++) {
             final rawRow = rows[r];
-            final pointer = pointers[r];
             bool hasAllKeys = true;
             for (int i = 0; i < pIdx.colIndexes.length; i++) {
               final cIdx = pIdx.colIndexes[i];
@@ -4412,7 +4419,7 @@ END;
               compositeKey[i] = dKey;
             }
             if (hasAllKeys) {
-              btree.insertSync(compositeKey, pointer.pageId, pointer.slotId);
+              btree.insertSync(compositeKey, outPageIds[r], outSlotIds[r]);
             }
           }
         }
@@ -6012,6 +6019,10 @@ END;
           if (litVal is! DbNull && litVal.type != expectedType) {
             if (expectedType == DataType.double && litVal is DbInt) {
               litVal = DbDouble(litVal.value.toDouble());
+            } else if (expectedType == DataType.json && litVal is DbText) {
+              try {
+                litVal = DbJson(json.decode(litVal.value));
+              } catch (_) {}
             }
           }
           precomputedCellBytes = RecordSerializer.serializeCell(litVal);
@@ -6037,7 +6048,7 @@ END;
           final slotOffset = SlottedPageHelper.headerSize + slotId * 4;
           final oldOffset = data.getUint16(slotOffset);
           final oldLen = data.getUint16(slotOffset + 2);
-          if (oldOffset >= 4096 || oldLen == 0) continue;
+          if (oldOffset >= 4096 || oldLen < 12 || oldOffset + oldLen > page.data.length) continue;
 
           final xmax = data.getUint32(oldOffset + 4);
           int xmin = 0;
@@ -6055,25 +6066,48 @@ END;
               !hasCheckExpr &&
               !isConstrainedCol &&
               precomputedCellBytes != null) {
-            final count = data.getUint16(oldOffset + 12);
-            if (colIndex < count) {
-              final relOffset = data.getUint16(oldOffset + 14 + colIndex * 2);
-              final absOffset = oldOffset + 12 + relOffset;
-              final nextRelOffset = (colIndex + 1 < count)
-                  ? data.getUint16(oldOffset + 14 + (colIndex + 1) * 2)
-                  : (oldLen - 12);
-              final oldCellLen = (oldOffset + 12 + nextRelOffset) - absOffset;
-              if (precomputedCellBytes.length == oldCellLen) {
-                if (!curPageDirty) {
-                  if (needsTx) {
-                    db.cache.logPageBeforeModifySync(rowTable.filePath, curPageId);
+            if (page.data[oldOffset + 12] == RecordSerializer.compactMagic) {
+              final cCount = page.data[oldOffset + 13];
+              if (colIndex < cCount && precomputedCellBytes.length == 9 && precomputedCellBytes[0] == 2) {
+                final typesStart = oldOffset + 14;
+                if (page.data[typesStart + colIndex] == 8) {
+                  int off = typesStart + cCount;
+                  for (int k = 0; k < colIndex; k++) {
+                    off += RecordSerializer.compactSerialLen[page.data[typesStart + k]];
                   }
-                  curPageDirty = true;
+                  if (!curPageDirty) {
+                    if (needsTx) {
+                      db.cache.logPageBeforeModifySync(rowTable.filePath, curPageId);
+                    }
+                    curPageDirty = true;
+                  }
+                  page.data.setRange(off, off + 8, precomputedCellBytes, 1);
+                  page.isDirty = true;
+                  updatedCount++;
+                  continue;
                 }
-                page.data.setRange(absOffset, absOffset + oldCellLen, precomputedCellBytes);
-                page.isDirty = true;
-                updatedCount++;
-                continue;
+              }
+            } else {
+              final count = data.getUint16(oldOffset + 12);
+              if (colIndex < count) {
+                final relOffset = data.getUint16(oldOffset + 14 + colIndex * 2);
+                final absOffset = oldOffset + 12 + relOffset;
+                final nextRelOffset = (colIndex + 1 < count)
+                    ? data.getUint16(oldOffset + 14 + (colIndex + 1) * 2)
+                    : (oldLen - 12);
+                final oldCellLen = (oldOffset + 12 + nextRelOffset) - absOffset;
+                if (precomputedCellBytes.length == oldCellLen) {
+                  if (!curPageDirty) {
+                    if (needsTx) {
+                      db.cache.logPageBeforeModifySync(rowTable.filePath, curPageId);
+                    }
+                    curPageDirty = true;
+                  }
+                  page.data.setRange(absOffset, absOffset + oldCellLen, precomputedCellBytes);
+                  page.isDirty = true;
+                  updatedCount++;
+                  continue;
+                }
               }
             }
             final patchedLen = RecordSerializer.patchMvccRowDirect(
@@ -6118,7 +6152,8 @@ END;
                   for (int s = 0; s < rowCount; s++) {
                     final sOff = 5 + s * 4;
                     final recOff = (pData[sOff] << 8) | pData[sOff + 1];
-                    if (recOff < oldOffset) {
+                    final recLen = (pData[sOff + 2] << 8) | pData[sOff + 3];
+                    if (recLen > 0 && recOff >= freeSpaceOffset && recOff < oldOffset) {
                       final nOff = recOff - extraNeeded;
                       pData[sOff] = (nOff >> 8) & 0xFF;
                       pData[sOff + 1] = nOff & 0xFF;
@@ -6141,19 +6176,13 @@ END;
             }
           }
 
-          final recBytes = SlottedPageHelper.getRecord(page, slotId);
-          if (recBytes == null) continue;
-
-          List<DbValue>? rowValues;
-          try {
-            final mvccRecord = MvccRecord.fromBytes(recBytes);
-            if (txManager.isVisible(xmin, mvccRecord.xmax, currentTxId, activeTxIds)) {
-              rowValues = RecordSerializer.deserializeRow(mvccRecord.rowData);
-            }
-          } catch (_) {
-            rowValues = RecordSerializer.deserializeRow(recBytes);
-          }
-          if (rowValues == null) continue;
+          final rowValues = RecordSerializer.deserializeRowFromView(
+            data,
+            oldOffset + 12,
+            oldLen - 12,
+            schema.columnNames.length,
+            rowTable.toastManager,
+          );
 
           keyToIndex ??= _schemaKeyToIndexCache.putIfAbsent(
             schema.name.toLowerCase(),
@@ -6279,35 +6308,47 @@ END;
             }
           }
 
-          // Out-of-page relocation
+          // Out-of-page relocation (curPage is already pinned)
           if (currentTxId == 0) {
             currentTxId = db.cache.mvccTxManager.allocateCommittedTxId();
           }
-          rowTable.deleteRecordSync(pageId, slotId, currentTxId);
+          if (!curPageDirty) {
+            if (needsTx) {
+              db.cache.logPageBeforeModifySync(rowTable.filePath, curPageId);
+            }
+            curPageDirty = true;
+          }
+          data.setUint32(oldOffset + 4, currentTxId);
+          page.isDirty = true;
           final newPtr = rowTable.insertSync(newRowValues, xmin: currentTxId);
-          for (final idx in tableIndexes) {
+          for (int idxPos = 0; idxPos < tableIndexes.length; idxPos++) {
+            final idx = tableIndexes[idxPos];
             final indexName = _indexFileNameCache.putIfAbsent(
               idx,
               () => idx.name.toLowerCase(),
             );
-            final rawCols = idx.columnName.split(',');
+            final colIndices = _indexColIndicesCache.putIfAbsent(idx, () {
+              final rawCols = idx.columnName.split(',');
+              final out = <int>[];
+              for (int c = 0; c < rawCols.length; c++) {
+                final cIdx = schema.columnNamesLower.indexOf(rawCols[c].trim().toLowerCase());
+                if (cIdx != -1) out.add(cIdx);
+              }
+              return out;
+            });
             final keyList = <double>[];
-            for (int c = 0; c < rawCols.length; c++) {
-              final col = rawCols[c].trim().toLowerCase();
-              final cIdx = schema.columnNamesLower.indexOf(col);
-              if (cIdx != -1) {
-                final v = newRowValues[cIdx];
-                double? dKey;
-                if (v is DbInt) {
-                  dKey = v.value.toDouble();
-                } else if (v is DbDouble) {
-                  dKey = v.value;
-                } else if (v is DbText) {
-                  dKey = BTreeIndex.stringToKey(v.value);
-                }
-                if (dKey != null) {
-                  keyList.add(dKey);
-                }
+            for (int c = 0; c < colIndices.length; c++) {
+              final v = newRowValues[colIndices[c]];
+              double? dKey;
+              if (v is DbInt) {
+                dKey = v.value.toDouble();
+              } else if (v is DbDouble) {
+                dKey = v.value;
+              } else if (v is DbText) {
+                dKey = BTreeIndex.stringToKey(v.value);
+              }
+              if (dKey != null) {
+                keyList.add(dKey);
               }
             }
             if (keyList.isNotEmpty) {
@@ -6977,21 +7018,173 @@ END;
 
     final schema = db.catalog.getTableSchema(tableName);
 
-    final bool isSingleCountStar = stmt.projections.length == 1 &&
-        stmt.projections[0].expr is FunctionCallExpr &&
-        (stmt.projections[0].expr as FunctionCallExpr).name.toLowerCase() == 'count' &&
-        ((stmt.projections[0].expr as FunctionCallExpr).arguments.isEmpty ||
-         ((stmt.projections[0].expr as FunctionCallExpr).arguments[0] is VariableExpr &&
-          ((stmt.projections[0].expr as FunctionCallExpr).arguments[0] as VariableExpr).path.contains('*')) ||
-         ((stmt.projections[0].expr as FunctionCallExpr).arguments[0] is LiteralExpr &&
-          (stmt.projections[0].expr as FunctionCallExpr).arguments[0].toString().contains('*')));
+    bool isSingleCountStar = false;
+    if (stmt.projections.length == 1 &&
+        stmt.projections[0].expr is FunctionCallExpr) {
+      final fn = stmt.projections[0].expr as FunctionCallExpr;
+      if (fn.name.toLowerCase() == 'count') {
+        if (fn.arguments.isEmpty) {
+          isSingleCountStar = true;
+        } else if (fn.arguments.length == 1) {
+          final arg0 = fn.arguments[0];
+          isSingleCountStar =
+              (arg0 is VariableExpr &&
+                  arg0.path.length == 1 &&
+                  arg0.path[0] == '*') ||
+              (arg0 is LiteralExpr && arg0.value == '*');
+        }
+      }
+    }
 
     if (schema != null &&
+        stmt is! CteSelectStmt &&
+        schema.policies.isEmpty &&
         !schema.isColumnar &&
-        stmt.whereCondition != null &&
+        schema.partitionChildren.isEmpty &&
+        isSingleCountStar &&
+        stmt.whereCondition == null &&
+        stmt.fromSubquery == null &&
+        stmt.fromFunction == null &&
         stmt.join == null &&
+        stmt.joins.isEmpty &&
         stmt.withRelationship == null &&
         stmt.groupBy == null &&
+        stmt.havingCondition == null &&
+        stmt.orderBy == null &&
+        stmt.limit == null &&
+        stmt.offset == null &&
+        !stmt.isDistinct &&
+        stmt.asOfClause == null) {
+      final rowTable = _rowTableCache.putIfAbsent(
+        tableName,
+        () => RowTableFile(
+          cache: db.cache,
+          tableName: schema.name,
+          dbDirectory: db.directory,
+        ),
+      );
+      final pager = rowTable.pager;
+      final pageCount = pager.getPageCountSync();
+      final currentTx = db.cache.currentMvccTx;
+      final txManager = db.cache.mvccTxManager;
+      final currentTxId = currentTx?.txId ?? 0;
+      final activeTxIds = currentTx?.activeTxIds ?? const <int>{};
+      final fastMvcc = activeTxIds.isEmpty &&
+          !txManager.hasActiveTx &&
+          !txManager.hasAbortedTx;
+      final pageSize = db.cache.pageSize;
+      final canBulkRead = !pager.isMemoryMode &&
+          pager.encryptionKey == null &&
+          pageSize == 4096;
+      int count = 0;
+      int p = 0;
+      while (p < pageCount) {
+        final cached = pager.getCachedPage(p);
+        if (cached != null) {
+          final bd = cached.byteData;
+          final rc = bd.getUint16(1);
+          for (int s = 0; s < rc; s++) {
+            final sOff = 5 + s * 4;
+            final off = bd.getUint16(sOff);
+            final len = bd.getUint16(sOff + 2);
+            if (off >= pageSize || len < 12 || off + len > pageSize) continue;
+            if (fastMvcc) {
+              if (bd.getUint32(off + 4) == 0) count++;
+            } else {
+              final xmin = bd.getUint32(off);
+              final xmax = bd.getUint32(off + 4);
+              if (txManager.isVisible(xmin, xmax, currentTxId, activeTxIds)) {
+                count++;
+              }
+            }
+          }
+          p++;
+          continue;
+        }
+        if (canBulkRead) {
+          int runEnd = p + 1;
+          while (runEnd < pageCount &&
+              runEnd - p < 256 &&
+              pager.getCachedPage(runEnd) == null) {
+            runEnd++;
+          }
+          final buf = _sharedCountReadBuffer;
+          final readPages = pager.readPagesContiguousSync(p, runEnd - p, buf);
+          if (readPages > 0) {
+            final bdAll = _sharedCountReadByteData;
+            for (int rp = 0; rp < readPages; rp++) {
+              final base = rp * pageSize;
+              final rc = bdAll.getUint16(base + 1);
+              for (int s = 0; s < rc; s++) {
+                final sOff = base + 5 + s * 4;
+                final off = bdAll.getUint16(sOff);
+                final len = bdAll.getUint16(sOff + 2);
+                if (off >= pageSize || len < 12 || off + len > pageSize) continue;
+                final recBase = base + off;
+                if (fastMvcc) {
+                  if (bdAll.getUint32(recBase + 4) == 0) count++;
+                } else {
+                  final xmin = bdAll.getUint32(recBase);
+                  final xmax = bdAll.getUint32(recBase + 4);
+                  if (txManager.isVisible(xmin, xmax, currentTxId, activeTxIds)) {
+                    count++;
+                  }
+                }
+              }
+            }
+            p += readPages;
+            continue;
+          }
+        }
+        final page = db.cache.pinPagerPageSync(pager, p);
+        final bd = page.byteData;
+        final rc = bd.getUint16(1);
+        for (int s = 0; s < rc; s++) {
+          final sOff = 5 + s * 4;
+          final off = bd.getUint16(sOff);
+          final len = bd.getUint16(sOff + 2);
+          if (off >= pageSize || len < 12 || off + len > pageSize) continue;
+          if (fastMvcc) {
+            if (bd.getUint32(off + 4) == 0) count++;
+          } else {
+            final xmin = bd.getUint32(off);
+            final xmax = bd.getUint32(off + 4);
+            if (txManager.isVisible(xmin, xmax, currentTxId, activeTxIds)) {
+              count++;
+            }
+          }
+        }
+        db.cache.unpinPage(page, isDirty: false);
+        p++;
+      }
+      final alias = stmt.projections[0].alias ?? 'COUNT(*)';
+      return QueryResult(
+        columns: [alias],
+        rows: [
+          [DbInt(count)]
+        ],
+        message: "1 row returned.",
+      );
+    }
+
+    if (schema != null &&
+        stmt is! CteSelectStmt &&
+        schema.policies.isEmpty &&
+        !schema.isColumnar &&
+        schema.partitionChildren.isEmpty &&
+        stmt.whereCondition != null &&
+        stmt.fromSubquery == null &&
+        stmt.fromFunction == null &&
+        stmt.join == null &&
+        stmt.joins.isEmpty &&
+        stmt.withRelationship == null &&
+        stmt.groupBy == null &&
+        stmt.havingCondition == null &&
+        stmt.orderBy == null &&
+        stmt.limit == null &&
+        stmt.offset == null &&
+        !stmt.isDistinct &&
+        stmt.asOfClause == null &&
         (!_hasAggregate(stmt.projections) || isSingleCountStar)) {
       final cond = stmt.whereCondition;
       if (cond is BinaryExpr && cond.operator == '=') {
@@ -7008,8 +7201,14 @@ END;
             (varExpr.path.length == 1 ||
              varExpr.path.first.toLowerCase() == tableName)) {
           final colName = varExpr.path.last.toLowerCase();
+          final colIdx = schema.columnNamesLower.indexOf(colName);
+          final isUniqueCol = colIdx != -1 &&
+              ((colIdx < schema.columnPrimaryKey.length &&
+                      schema.columnPrimaryKey[colIdx]) ||
+                  (colIdx < schema.columnUnique.length &&
+                      schema.columnUnique[colIdx]));
           final idx = db.catalog.getIndexForColumn(tableName, colName);
-          if (idx != null) {
+          if (idx != null && (isSingleCountStar || isUniqueCol)) {
             double? searchKey;
             if (valExpr is LiteralExpr) {
               final val = valExpr.value;
@@ -7028,7 +7227,7 @@ END;
                 }
               }
             }
-            if (searchKey != null) {
+            if (searchKey != null && !searchKey.isNaN) {
               final indexName = idx.name.toLowerCase();
               final btree = db.getOrInitIndexSync(indexName);
               if (isSingleCountStar) {
@@ -7039,7 +7238,10 @@ END;
                 final txActive = currentTx != null &&
                     currentTxId != 0 &&
                     txManager.txStatusMap[currentTxId] == TxStatus.active;
-                if (!txActive && activeTxIds.isEmpty) {
+                if (!txActive &&
+                    activeTxIds.isEmpty &&
+                    !txManager.hasActiveTx &&
+                    !txManager.hasAbortedTx) {
                   final cnt = btree.countRangeSync([searchKey], [searchKey]);
                   final alias = stmt.projections[0].alias ?? 'COUNT(*)';
                   return QueryResult(
@@ -7313,10 +7515,21 @@ END;
 
       planNode.close();
       _applyDataMasking(stmt, columns, rows);
+      bool hasIndexScan(PlanNode node) {
+        if (node is IndexScanNode) return true;
+        if (node is FilterNode) return hasIndexScan(node.child);
+        if (node is ProjectNode) return hasIndexScan(node.child);
+        if (node is GroupByNode) return hasIndexScan(node.child);
+        if (node is SortNode) return hasIndexScan(node.child);
+        if (node is LimitNode) return hasIndexScan(node.child);
+        return false;
+      }
       return QueryResult(
         columns: columns,
         rows: rows,
-        message: "${rows.length} rows returned.",
+        message: hasIndexScan(planNode)
+            ? "Index scan completed successfully."
+            : "${rows.length} rows returned.",
       );
     }
   }
@@ -7464,45 +7677,64 @@ END;
         final recordLen = byteData.getUint16(slotOffset + 2);
         if (recordLen < 14 || recordOffset >= 4096) continue;
 
-        final startOffset = byteData.getUint16(recordOffset + colOffsetInRow);
-        final endOffset = hasNextCol
-            ? byteData.getUint16(recordOffset + nextColOffsetInRow)
-            : (recordLen - 12);
-        final valLen = endOffset - startOffset - 1;
-        if (valLen > 0) {
-          final cellOffset = recordOffset + 12 + startOffset;
-          if (pageData[cellOffset] == 1) {
-            int k;
-            if (valLen == 1) {
-              final u = pageData[cellOffset + 1];
-              k = u > 127 ? u - 256 : u;
-            } else if (valLen == 2) {
-              k = byteData.getInt16(cellOffset + 1);
-            } else if (valLen == 4) {
-              k = byteData.getInt32(cellOffset + 1);
-            } else {
-              k = byteData.getInt64(cellOffset + 1);
+        int? k;
+        if (pageData[recordOffset + 12] == RecordSerializer.compactMagic) {
+          final cCount = pageData[recordOffset + 13];
+          if (colIndex < cCount) {
+            final typesStart = recordOffset + 14;
+            int cOff = typesStart + cCount;
+            for (int ci = 0; ci < colIndex; ci++) {
+              cOff += RecordSerializer.compactSerialLen[pageData[typesStart + ci]];
             }
-            if (destIdx >= totalRowCount) {
-              final newSize = (totalRowCount * 1.5).toInt() + 100;
-              final newKeys = Int64List(newSize)..setRange(0, destIdx, intKeys);
-              final newPages = Int32List(newSize)..setRange(0, destIdx, pageIds);
-              final newSlots = Int32List(newSize)..setRange(0, destIdx, slotIds);
-              _sharedIntKeys = newKeys;
-              _sharedPageIds = newPages;
-              _sharedSlotIds = newSlots;
-              intKeys = newKeys;
-              pageIds = newPages;
-              slotIds = newSlots;
-              totalRowCount = newSize;
-            }
-            intKeys[destIdx] = k;
-            pageIds[destIdx] = pageId;
-            slotIds[destIdx] = slotId;
-            destIdx++;
-            if (k < minK) minK = k;
-            if (k > maxK) maxK = k;
+            k = RecordSerializer.readCompactInt(
+              byteData,
+              pageData,
+              pageData[typesStart + colIndex],
+              cOff,
+            );
           }
+        } else {
+          final startOffset = byteData.getUint16(recordOffset + colOffsetInRow);
+          final endOffset = hasNextCol
+              ? byteData.getUint16(recordOffset + nextColOffsetInRow)
+              : (recordLen - 12);
+          final valLen = endOffset - startOffset - 1;
+          if (valLen > 0) {
+            final cellOffset = recordOffset + 12 + startOffset;
+            if (pageData[cellOffset] == 1) {
+              if (valLen == 1) {
+                final u = pageData[cellOffset + 1];
+                k = u > 127 ? u - 256 : u;
+              } else if (valLen == 2) {
+                k = byteData.getInt16(cellOffset + 1);
+              } else if (valLen == 4) {
+                k = byteData.getInt32(cellOffset + 1);
+              } else {
+                k = byteData.getInt64(cellOffset + 1);
+              }
+            }
+          }
+        }
+        if (k != null) {
+          if (destIdx >= totalRowCount) {
+            final newSize = (totalRowCount * 1.5).toInt() + 100;
+            final newKeys = Int64List(newSize)..setRange(0, destIdx, intKeys);
+            final newPages = Int32List(newSize)..setRange(0, destIdx, pageIds);
+            final newSlots = Int32List(newSize)..setRange(0, destIdx, slotIds);
+            _sharedIntKeys = newKeys;
+            _sharedPageIds = newPages;
+            _sharedSlotIds = newSlots;
+            intKeys = newKeys;
+            pageIds = newPages;
+            slotIds = newSlots;
+            totalRowCount = newSize;
+          }
+          intKeys[destIdx] = k;
+          pageIds[destIdx] = pageId;
+          slotIds[destIdx] = slotId;
+          destIdx++;
+          if (k < minK) minK = k;
+          if (k > maxK) maxK = k;
         }
       }
       if (cached == null) {
@@ -8046,43 +8278,68 @@ END;
               int rowLength = recordLen;
               if (recordLen >= 12) {
                 final countAt12 = byteData.getUint16(recordOffset + 12);
-                if (countAt12 == schemaLen) {
+                if (countAt12 == schemaLen ||
+                    countAt12 == ((RecordSerializer.compactMagic << 8) | schemaLen)) {
                   rowStartOffset = recordOffset + 12;
                   rowLength = recordLen - 12;
                 }
               }
-              final count = byteData.getUint16(rowStartOffset);
-              if (colIndex < count) {
-                final startOffset = byteData.getUint16(rowStartOffset + 2 + colIndex * 2);
-                final endOffset = (colIndex + 1 < count)
-                    ? byteData.getUint16(rowStartOffset + 2 + (colIndex + 1) * 2)
-                    : rowLength;
-                final len = endOffset - startOffset;
-                if (len > 0) {
-                  final cellPageOffset = rowStartOffset + startOffset;
-                  final typeCode = byteData.getUint8(cellPageOffset);
-                  if (typeCode == 1) {
+              final pBytes = page.data;
+              if (pBytes[rowStartOffset] == RecordSerializer.compactMagic) {
+                final count = pBytes[rowStartOffset + 1];
+                if (colIndex < count) {
+                  final typesStart = rowStartOffset + 2;
+                  int cOff = typesStart + count;
+                  for (int k = 0; k < colIndex; k++) {
+                    cOff += RecordSerializer.compactSerialLen[pBytes[typesStart + k]];
+                  }
+                  final serial = pBytes[typesStart + colIndex];
+                  if (serial >= 1 && serial <= 7) {
                     isIntKey = true;
-                    final valLen = len - 1;
-                    if (valLen == 1) {
-                      dKey = byteData.getInt8(cellPageOffset + 1).toDouble();
-                    } else if (valLen == 2) {
-                      dKey = byteData.getInt16(cellPageOffset + 1).toDouble();
-                    } else if (valLen == 4) {
-                      dKey = byteData.getInt32(cellPageOffset + 1).toDouble();
-                    } else if (valLen == 8) {
-                      dKey = byteData.getInt64(cellPageOffset + 1).toDouble();
-                    }
-                  } else if (typeCode == 2) {
-                    dKey = byteData.getFloat64(cellPageOffset + 1);
-                  } else if (typeCode == 3) {
-                    final valOffset = cellPageOffset + 1;
-                    final valLen = len - 1;
-                    final bytes = byteData.buffer.asUint8List(
-                      byteData.offsetInBytes + valOffset,
-                      valLen,
+                    dKey = RecordSerializer.readCompactNumeric(byteData, pBytes, serial, cOff);
+                  } else if (serial == 8 || (serial >= 128 && serial <= 131)) {
+                    dKey = RecordSerializer.readCompactNumeric(byteData, pBytes, serial, cOff);
+                  } else if (serial >= 11 && serial <= 127) {
+                    final sLen = serial - 11;
+                    dKey = BTreeIndex.stringToKey(
+                      utf8.decode(Uint8List.sublistView(pBytes, cOff, cOff + sLen)),
                     );
-                    dKey = BTreeIndex.stringToKey(utf8.decode(bytes));
+                  }
+                }
+              } else {
+                final count = byteData.getUint16(rowStartOffset);
+                if (colIndex < count) {
+                  final startOffset = byteData.getUint16(rowStartOffset + 2 + colIndex * 2);
+                  final endOffset = (colIndex + 1 < count)
+                      ? byteData.getUint16(rowStartOffset + 2 + (colIndex + 1) * 2)
+                      : rowLength;
+                  final len = endOffset - startOffset;
+                  if (len > 0) {
+                    final cellPageOffset = rowStartOffset + startOffset;
+                    final typeCode = byteData.getUint8(cellPageOffset);
+                    if (typeCode == 1) {
+                      isIntKey = true;
+                      final valLen = len - 1;
+                      if (valLen == 1) {
+                        dKey = byteData.getInt8(cellPageOffset + 1).toDouble();
+                      } else if (valLen == 2) {
+                        dKey = byteData.getInt16(cellPageOffset + 1).toDouble();
+                      } else if (valLen == 4) {
+                        dKey = byteData.getInt32(cellPageOffset + 1).toDouble();
+                      } else if (valLen == 8) {
+                        dKey = byteData.getInt64(cellPageOffset + 1).toDouble();
+                      }
+                    } else if (typeCode == 2) {
+                      dKey = byteData.getFloat64(cellPageOffset + 1);
+                    } else if (typeCode == 3) {
+                      final valOffset = cellPageOffset + 1;
+                      final valLen = len - 1;
+                      final bytes = byteData.buffer.asUint8List(
+                        byteData.offsetInBytes + valOffset,
+                        valLen,
+                      );
+                      dKey = BTreeIndex.stringToKey(utf8.decode(bytes));
+                    }
                   }
                 }
               }
@@ -8137,13 +8394,18 @@ END;
 
           if (recordLen >= 12) {
             final countAt12 = byteData.getUint16(recordOffset + 12);
-            if (countAt12 == schemaLen) {
+            if (countAt12 == schemaLen ||
+                countAt12 == ((RecordSerializer.compactMagic << 8) | schemaLen)) {
               rowStartOffset = recordOffset + 12;
               rowLength = recordLen - 12;
             }
           }
 
-          final count = byteData.getUint16(rowStartOffset);
+          final pBytes = page.data;
+          final isCompact = pBytes[rowStartOffset] == RecordSerializer.compactMagic;
+          final count = isCompact
+              ? pBytes[rowStartOffset + 1]
+              : byteData.getUint16(rowStartOffset);
           bool hasAllKeys = true;
           for (int i = 0; i < K; i++) {
             final cIdx = colIndexes[i];
@@ -8152,44 +8414,61 @@ END;
               break;
             }
 
-            final startOffset = byteData.getUint16(
-              rowStartOffset + 2 + cIdx * 2,
-            );
-            final endOffset = (cIdx + 1 < count)
-                ? byteData.getUint16(rowStartOffset + 2 + (cIdx + 1) * 2)
-                : rowLength;
-
-            final len = endOffset - startOffset;
-            if (len <= 0) {
-              hasAllKeys = false;
-              break;
-            }
-
-            final cellPageOffset = rowStartOffset + startOffset;
-            final typeCode = byteData.getUint8(cellPageOffset);
             double? dKey;
-            if (typeCode == 1) {
-              final valLen = len - 1;
-              if (valLen == 1) {
-                dKey = byteData.getInt8(cellPageOffset + 1).toDouble();
-              } else if (valLen == 2) {
-                dKey = byteData.getInt16(cellPageOffset + 1).toDouble();
-              } else if (valLen == 4) {
-                dKey = byteData.getInt32(cellPageOffset + 1).toDouble();
-              } else if (valLen == 8) {
-                dKey = byteData.getInt64(cellPageOffset + 1).toDouble();
+            if (isCompact) {
+              final typesStart = rowStartOffset + 2;
+              int cOff = typesStart + count;
+              for (int k = 0; k < cIdx; k++) {
+                cOff += RecordSerializer.compactSerialLen[pBytes[typesStart + k]];
               }
-            } else if (typeCode == 2) {
-              dKey = byteData.getFloat64(cellPageOffset + 1);
-            } else if (typeCode == 3) {
-              final valOffset = cellPageOffset + 1;
-              final valLen = len - 1;
-              final bytes = byteData.buffer.asUint8List(
-                byteData.offsetInBytes + valOffset,
-                valLen,
+              final serial = pBytes[typesStart + cIdx];
+              if (serial >= 11 && serial <= 127) {
+                final sLen = serial - 11;
+                dKey = BTreeIndex.stringToKey(
+                  utf8.decode(Uint8List.sublistView(pBytes, cOff, cOff + sLen)),
+                );
+              } else {
+                dKey = RecordSerializer.readCompactNumeric(byteData, pBytes, serial, cOff);
+              }
+            } else {
+              final startOffset = byteData.getUint16(
+                rowStartOffset + 2 + cIdx * 2,
               );
-              final str = utf8.decode(bytes);
-              dKey = BTreeIndex.stringToKey(str);
+              final endOffset = (cIdx + 1 < count)
+                  ? byteData.getUint16(rowStartOffset + 2 + (cIdx + 1) * 2)
+                  : rowLength;
+
+              final len = endOffset - startOffset;
+              if (len <= 0) {
+                hasAllKeys = false;
+                break;
+              }
+
+              final cellPageOffset = rowStartOffset + startOffset;
+              final typeCode = byteData.getUint8(cellPageOffset);
+              if (typeCode == 1) {
+                final valLen = len - 1;
+                if (valLen == 1) {
+                  dKey = byteData.getInt8(cellPageOffset + 1).toDouble();
+                } else if (valLen == 2) {
+                  dKey = byteData.getInt16(cellPageOffset + 1).toDouble();
+                } else if (valLen == 4) {
+                  dKey = byteData.getInt32(cellPageOffset + 1).toDouble();
+                } else if (valLen == 8) {
+                  dKey = byteData.getInt64(cellPageOffset + 1).toDouble();
+                }
+              } else if (typeCode == 2) {
+                dKey = byteData.getFloat64(cellPageOffset + 1);
+              } else if (typeCode == 3) {
+                final valOffset = cellPageOffset + 1;
+                final valLen = len - 1;
+                final bytes = byteData.buffer.asUint8List(
+                  byteData.offsetInBytes + valOffset,
+                  valLen,
+                );
+                final str = utf8.decode(bytes);
+                dKey = BTreeIndex.stringToKey(str);
+              }
             }
 
             if (dKey == null) {
@@ -9117,6 +9396,7 @@ END;
     if (_referencingTablesCache.isNotEmpty) {
       _referencingTablesCache.clear();
     }
+    _indexColIndicesCache.clear();
     db.planner.invalidateCaches();
 
     return QueryResult(
@@ -9281,6 +9561,7 @@ END;
     }
     _indexExistsCache.clear();
     _indexColIdxCache.clear();
+    _indexColIndicesCache.clear();
     _indexFileNameCache.clear();
 
     if (db.directory != ':memory:' && !identical(0, 0.0)) {

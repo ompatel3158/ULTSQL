@@ -435,13 +435,18 @@ Float64List runParallelIndexKeyExtractor(IndexExtractorTask task) {
 
       if (recordLen >= 12) {
         final countAt12 = byteData.getUint16(recordOffset + 12);
-        if (countAt12 == schemaLen) {
+        if (countAt12 == schemaLen ||
+            countAt12 == ((RecordSerializer.compactMagic << 8) | schemaLen)) {
           rowStartOffset = recordOffset + 12;
           rowLength = recordLen - 12;
         }
       }
 
-      final count = byteData.getUint16(rowStartOffset);
+      final pageBytes = page.data;
+      final isCompact = pageBytes[rowStartOffset] == RecordSerializer.compactMagic;
+      final count = isCompact
+          ? pageBytes[rowStartOffset + 1]
+          : byteData.getUint16(rowStartOffset);
 
       bool hasAllKeys = true;
       final compositeKey = List<double>.filled(K, 0.0);
@@ -452,43 +457,59 @@ Float64List runParallelIndexKeyExtractor(IndexExtractorTask task) {
           break;
         }
 
-        // Get cell offset and length within the page
-        final startOffset = byteData.getUint16(rowStartOffset + 2 + cIdx * 2);
-        final endOffset = (cIdx + 1 < count)
-            ? byteData.getUint16(rowStartOffset + 2 + (cIdx + 1) * 2)
-            : rowLength;
-
-        final len = endOffset - startOffset;
-        if (len <= 0) {
-          hasAllKeys = false;
-          break;
-        }
-
-        final cellPageOffset = rowStartOffset + startOffset;
-        final typeCode = byteData.getUint8(cellPageOffset);
         double? dKey;
-        if (typeCode == 1) {
-          final valLen = len - 1;
-          if (valLen == 1) {
-            dKey = byteData.getInt8(cellPageOffset + 1).toDouble();
-          } else if (valLen == 2) {
-            dKey = byteData.getInt16(cellPageOffset + 1).toDouble();
-          } else if (valLen == 4) {
-            dKey = byteData.getInt32(cellPageOffset + 1).toDouble();
-          } else if (valLen == 8) {
-            dKey = byteData.getInt64(cellPageOffset + 1).toDouble();
+        if (isCompact) {
+          final typesStart = rowStartOffset + 2;
+          int cOff = typesStart + count;
+          for (int k = 0; k < cIdx; k++) {
+            cOff += RecordSerializer.compactSerialLen[pageBytes[typesStart + k]];
           }
-        } else if (typeCode == 2) {
-          dKey = byteData.getFloat64(cellPageOffset + 1);
-        } else if (typeCode == 3) {
-          final valOffset = cellPageOffset + 1;
-          final valLen = len - 1;
-          final bytes = byteData.buffer.asUint8List(
-            byteData.offsetInBytes + valOffset,
-            valLen,
-          );
-          final str = utf8.decode(bytes);
-          dKey = BTreeIndex.stringToKey(str);
+          final serial = pageBytes[typesStart + cIdx];
+          if (serial >= 11 && serial <= 127) {
+            final sLen = serial - 11;
+            final str = utf8.decode(Uint8List.sublistView(pageBytes, cOff, cOff + sLen));
+            dKey = BTreeIndex.stringToKey(str);
+          } else {
+            dKey = RecordSerializer.readCompactNumeric(byteData, pageBytes, serial, cOff);
+          }
+        } else {
+          // Get cell offset and length within the page
+          final startOffset = byteData.getUint16(rowStartOffset + 2 + cIdx * 2);
+          final endOffset = (cIdx + 1 < count)
+              ? byteData.getUint16(rowStartOffset + 2 + (cIdx + 1) * 2)
+              : rowLength;
+
+          final len = endOffset - startOffset;
+          if (len <= 0) {
+            hasAllKeys = false;
+            break;
+          }
+
+          final cellPageOffset = rowStartOffset + startOffset;
+          final typeCode = byteData.getUint8(cellPageOffset);
+          if (typeCode == 1) {
+            final valLen = len - 1;
+            if (valLen == 1) {
+              dKey = byteData.getInt8(cellPageOffset + 1).toDouble();
+            } else if (valLen == 2) {
+              dKey = byteData.getInt16(cellPageOffset + 1).toDouble();
+            } else if (valLen == 4) {
+              dKey = byteData.getInt32(cellPageOffset + 1).toDouble();
+            } else if (valLen == 8) {
+              dKey = byteData.getInt64(cellPageOffset + 1).toDouble();
+            }
+          } else if (typeCode == 2) {
+            dKey = byteData.getFloat64(cellPageOffset + 1);
+          } else if (typeCode == 3) {
+            final valOffset = cellPageOffset + 1;
+            final valLen = len - 1;
+            final bytes = byteData.buffer.asUint8List(
+              byteData.offsetInBytes + valOffset,
+              valLen,
+            );
+            final str = utf8.decode(bytes);
+            dKey = BTreeIndex.stringToKey(str);
+          }
         }
 
         if (dKey == null) {

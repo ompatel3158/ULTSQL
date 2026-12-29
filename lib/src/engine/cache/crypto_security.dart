@@ -120,21 +120,31 @@ class CryptoSecurity {
     return Uint8List.fromList(hmac.convert(utf8.encode(domain)).bytes);
   }
 
+  static final Uint8List _hmacHeader4 = Uint8List(4);
+  static final ByteData _hmacHeader4Bd = ByteData.sublistView(_hmacHeader4);
+
   /// Computes a 32-byte HMAC-SHA256 tag over `pageId || iv || ciphertext`.
   /// Including both `pageId` and the per-write `iv` prevents cross-page swap
   /// attacks and IV tampering/removal.
+  /// Streams the three segments directly into HMAC-SHA256 without allocating
+  /// or copying a combined page-sized buffer.
   static Uint8List computePageHmacWithIv(
     Uint8List authKey,
     int pageId,
     Uint8List iv,
-    Uint8List ciphertext,
-  ) {
-    final hmac = Hmac(sha256, authKey);
-    final payload = Uint8List(4 + iv.length + ciphertext.length);
-    ByteData.sublistView(payload, 0, 4).setUint32(0, pageId, Endian.big);
-    payload.setRange(4, 4 + iv.length, iv);
-    payload.setRange(4 + iv.length, payload.length, ciphertext);
-    return Uint8List.fromList(hmac.convert(payload).bytes);
+    Uint8List ciphertext, [
+    Hmac? cachedHmac,
+  ]) {
+    final hmac = cachedHmac ?? Hmac(sha256, authKey);
+    Digest? result;
+    final sink = hmac.startChunkedConversion(_SingleDigestSink((d) => result = d));
+    _hmacHeader4Bd.setUint32(0, pageId, Endian.big);
+    sink.add(_hmacHeader4);
+    sink.add(iv);
+    sink.add(ciphertext);
+    sink.close();
+    final b = result!.bytes;
+    return b is Uint8List ? b : Uint8List.fromList(b);
   }
 
   /// Constant-time verification of HMAC-SHA256 tag over `pageId || iv || ciphertext`.
@@ -143,10 +153,11 @@ class CryptoSecurity {
     int pageId,
     Uint8List iv,
     Uint8List ciphertext,
-    List<int> expectedTag,
-  ) {
+    List<int> expectedTag, [
+    Hmac? cachedHmac,
+  ]) {
     if (expectedTag.length != 32) return false;
-    final calculated = computePageHmacWithIv(authKey, pageId, iv, ciphertext);
+    final calculated = computePageHmacWithIv(authKey, pageId, iv, ciphertext, cachedHmac);
     return constantTimeEquals(calculated, expectedTag);
   }
 
@@ -286,4 +297,15 @@ class CryptoSecurity {
       wipe(authSub);
     }
   }
+}
+
+class _SingleDigestSink implements Sink<Digest> {
+  final void Function(Digest) onDigest;
+  _SingleDigestSink(this.onDigest);
+
+  @override
+  void add(Digest data) => onDigest(data);
+
+  @override
+  void close() {}
 }

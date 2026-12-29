@@ -1138,11 +1138,11 @@ class Catalog {
   List<IndexSchema> getAllIndexes() => _indexes.values.toList();
 
   IndexSchema? getIndexForColumn(String tableName, String columnName) {
-    final tName = tableName.toLowerCase();
     final cName = columnName.toLowerCase();
-    for (final idx in _indexes.values) {
-      if (idx.tableName.toLowerCase() == tName &&
-          idx.columnName.toLowerCase() == cName) {
+    final tableIdxs = getIndexesForTable(tableName);
+    for (int i = 0; i < tableIdxs.length; i++) {
+      final idx = tableIdxs[i];
+      if (idx.columnName.toLowerCase() == cName) {
         return idx;
       }
     }

@@ -14,6 +14,397 @@ final Uint8List _sharedTempBuffer = sharedTempBuffer;
 final ByteData _sharedTempByteData = sharedTempByteData;
 
 class RecordSerializer {
+  static const int compactMagic = 0xFF;
+  static const int maxCompactCols = 16;
+  static const int maxCompactTextLen = 116; // serial codes 11..127
+
+  // Serial type codes for compact v2 RowData:
+  //   0 = NULL (0B)
+  //   1 = INT 0 (0B)
+  //   2 = INT 1 (0B)
+  //   3 = INT8 (1B)
+  //   4 = INT16 (2B)
+  //   5 = INT24 (3B)
+  //   6 = INT32 (4B)
+  //   7 = INT64 (8B)
+  //   8 = FLOAT64 (8B)
+  //   9 = BOOL false (0B)
+  //  10 = BOOL true (0B)
+  //  11..127 = UTF-8 TEXT of length (code - 11)
+  //  128 = FLOAT64 +0.0 (0B)
+  //  129 = FLOAT64 exact int16 (2B)
+  //  130 = FLOAT64 exact int16 / 10.0 (2B)
+  //  131 = FLOAT64 exact int16 / 100.0 (2B)
+  static final Uint8List compactSerialLen = _buildCompactSerialLen();
+
+  static Uint8List _buildCompactSerialLen() {
+    final t = Uint8List(256);
+    t[3] = 1;
+    t[4] = 2;
+    t[5] = 3;
+    t[6] = 4;
+    t[7] = 8;
+    t[8] = 8;
+    for (int c = 11; c <= 127; c++) {
+      t[c] = c - 11;
+    }
+    t[129] = 2;
+    t[130] = 2;
+    t[131] = 2;
+    return t;
+  }
+
+  @pragma('vm:prefer-inline')
+  static int _encodeCompactDouble(
+    Uint8List dest,
+    ByteData bd,
+    int typeIdx,
+    int cur,
+    int maxLen,
+    double d,
+  ) {
+    if (d == 0.0) {
+      if (!d.isNegative) {
+        dest[typeIdx] = 128;
+        return cur;
+      }
+      if (cur + 8 > maxLen) return -1;
+      dest[typeIdx] = 8;
+      bd.setFloat64(cur, d);
+      return cur + 8;
+    }
+    if (d >= -32768.0 && d <= 32767.0) {
+      final s10 = d * 10.0;
+      if (s10 >= -32768.0 && s10 <= 32767.0) {
+        final i10 = s10.toInt();
+        if (i10 / 10.0 == d) {
+          if (cur + 2 > maxLen) return -1;
+          dest[typeIdx] = 130;
+          bd.setInt16(cur, i10);
+          return cur + 2;
+        }
+      }
+      final s100 = d * 100.0;
+      if (s100 >= -32768.0 && s100 <= 32767.0) {
+        final i100 = s100.toInt();
+        if (i100 / 100.0 == d) {
+          if (cur + 2 > maxLen) return -1;
+          dest[typeIdx] = 131;
+          bd.setInt16(cur, i100);
+          return cur + 2;
+        }
+      }
+      final i1 = d.toInt();
+      if (i1.toDouble() == d) {
+        if (cur + 2 > maxLen) return -1;
+        dest[typeIdx] = 129;
+        bd.setInt16(cur, i1);
+        return cur + 2;
+      }
+    }
+    if (cur + 8 > maxLen) return -1;
+    dest[typeIdx] = 8;
+    bd.setFloat64(cur, d);
+    return cur + 8;
+  }
+
+  @pragma('vm:prefer-inline')
+  static int readInt24(Uint8List bytes, int pos) {
+    final v = (bytes[pos] << 16) | (bytes[pos + 1] << 8) | bytes[pos + 2];
+    return v >= 0x800000 ? v - 0x1000000 : v;
+  }
+
+  @pragma('vm:prefer-inline')
+  static int? readCompactInt(
+    ByteData data,
+    Uint8List bytes,
+    int serial,
+    int off,
+  ) {
+    switch (serial) {
+      case 1:
+        return 0;
+      case 2:
+        return 1;
+      case 3:
+        return data.getInt8(off);
+      case 4:
+        return data.getInt16(off);
+      case 5:
+        return readInt24(bytes, off);
+      case 6:
+        return data.getInt32(off);
+      case 7:
+        return data.getInt64(off);
+      default:
+        return null;
+    }
+  }
+
+  @pragma('vm:prefer-inline')
+  static double? readCompactNumeric(
+    ByteData data,
+    Uint8List bytes,
+    int serial,
+    int off,
+  ) {
+    switch (serial) {
+      case 1:
+        return 0.0;
+      case 2:
+        return 1.0;
+      case 3:
+        return data.getInt8(off).toDouble();
+      case 4:
+        return data.getInt16(off).toDouble();
+      case 5:
+        return readInt24(bytes, off).toDouble();
+      case 6:
+        return data.getInt32(off).toDouble();
+      case 7:
+        return data.getInt64(off).toDouble();
+      case 8:
+        return data.getFloat64(off);
+      case 128:
+        return 0.0;
+      case 129:
+        return data.getInt16(off).toDouble();
+      case 130:
+        return data.getInt16(off) / 10.0;
+      case 131:
+        return data.getInt16(off) / 100.0;
+      default:
+        return null;
+    }
+  }
+
+  @pragma('vm:prefer-inline')
+  static DbValue decodeCompactCell(
+    ByteData data,
+    Uint8List bytes,
+    int serial,
+    int off,
+  ) {
+    if (serial >= 11 && serial <= 127) {
+      final len = serial - 11;
+      if (len == 0) return DbText('');
+      return DbText(utf8.decode(Uint8List.sublistView(bytes, off, off + len)));
+    }
+    switch (serial) {
+      case 0:
+        return const DbNull();
+      case 1:
+        return DbInt(0);
+      case 2:
+        return DbInt(1);
+      case 3:
+        return DbInt(data.getInt8(off));
+      case 4:
+        return DbInt(data.getInt16(off));
+      case 5:
+        return DbInt(readInt24(bytes, off));
+      case 6:
+        return DbInt(data.getInt32(off));
+      case 7:
+        return DbInt(data.getInt64(off));
+      case 8:
+        return DbDouble(data.getFloat64(off));
+      case 128:
+        return DbDouble(0.0);
+      case 129:
+        return DbDouble(data.getInt16(off).toDouble());
+      case 130:
+        return DbDouble(data.getInt16(off) / 10.0);
+      case 131:
+        return DbDouble(data.getInt16(off) / 100.0);
+      case 9:
+        return const DbBool(false);
+      case 10:
+        return const DbBool(true);
+      default:
+        return const DbNull();
+    }
+  }
+
+  static int _trySerializeCompactMvccDbValues(
+    Uint8List dest,
+    ByteData bd,
+    List<DbValue> values,
+  ) {
+    final count = values.length;
+    if (count == 0 || count > maxCompactCols || dest.length < 14 + count) {
+      return -1;
+    }
+    dest[12] = compactMagic;
+    dest[13] = count;
+    int cur = 14 + count;
+    final maxLen = dest.length;
+    for (int i = 0; i < count; i++) {
+      final val = values[i];
+      if (val is DbNull) {
+        dest[14 + i] = 0;
+      } else if (val is DbInt) {
+        final v = val.value;
+        if (v == 0) {
+          dest[14 + i] = 1;
+        } else if (v == 1) {
+          dest[14 + i] = 2;
+        } else if (v >= -128 && v <= 127) {
+          if (cur + 1 > maxLen) return -1;
+          dest[14 + i] = 3;
+          dest[cur] = v & 0xFF;
+          cur += 1;
+        } else if (v >= -32768 && v <= 32767) {
+          if (cur + 2 > maxLen) return -1;
+          dest[14 + i] = 4;
+          bd.setInt16(cur, v);
+          cur += 2;
+        } else if (v >= -8388608 && v <= 8388607) {
+          if (cur + 3 > maxLen) return -1;
+          dest[14 + i] = 5;
+          dest[cur] = (v >> 16) & 0xFF;
+          dest[cur + 1] = (v >> 8) & 0xFF;
+          dest[cur + 2] = v & 0xFF;
+          cur += 3;
+        } else if (v >= -2147483648 && v <= 2147483647) {
+          if (cur + 4 > maxLen) return -1;
+          dest[14 + i] = 6;
+          bd.setInt32(cur, v);
+          cur += 4;
+        } else {
+          if (cur + 8 > maxLen) return -1;
+          dest[14 + i] = 7;
+          bd.setInt64(cur, v);
+          cur += 8;
+        }
+      } else if (val is DbDouble) {
+        cur = _encodeCompactDouble(dest, bd, 14 + i, cur, maxLen, val.value);
+        if (cur < 0) return -1;
+      } else if (val is DbBool) {
+        dest[14 + i] = val.value ? 10 : 9;
+      } else if (val is DbText) {
+        final str = val.value;
+        final sLen = str.length;
+        if (sLen > maxCompactTextLen || cur + sLen > maxLen) return -1;
+        bool ascii = true;
+        for (int k = 0; k < sLen; k++) {
+          final cu = str.codeUnitAt(k);
+          if (cu >= 0x80) {
+            ascii = false;
+            break;
+          }
+          dest[cur + k] = cu;
+        }
+        if (ascii) {
+          dest[14 + i] = 11 + sLen;
+          cur += sLen;
+        } else {
+          final bytes = utf8.encoder.convert(str);
+          if (bytes.length > maxCompactTextLen || cur + bytes.length > maxLen) return -1;
+          dest[14 + i] = 11 + bytes.length;
+          dest.setRange(cur, cur + bytes.length, bytes);
+          cur += bytes.length;
+        }
+      } else {
+        return -1;
+      }
+    }
+    return cur;
+  }
+
+  static int _trySerializeCompactMvccRaw(
+    Uint8List dest,
+    ByteData bd,
+    List<dynamic> values,
+    List<DataType> colTypes,
+  ) {
+    final count = values.length;
+    if (count == 0 || count > maxCompactCols || dest.length < 14 + count) {
+      return -1;
+    }
+    dest[12] = compactMagic;
+    dest[13] = count;
+    int cur = 14 + count;
+    final maxLen = dest.length;
+    for (int i = 0; i < count; i++) {
+      final val = values[i];
+      if (val == null) {
+        dest[14 + i] = 0;
+      } else if (val is int) {
+        final expectedType = i < colTypes.length ? colTypes[i] : DataType.integer;
+        if (expectedType == DataType.double || expectedType == DataType.decimal) {
+          cur = _encodeCompactDouble(dest, bd, 14 + i, cur, maxLen, val.toDouble());
+          if (cur < 0) return -1;
+        } else if (expectedType == DataType.boolean) {
+          dest[14 + i] = val != 0 ? 10 : 9;
+        } else if (val == 0) {
+          dest[14 + i] = 1;
+        } else if (val == 1) {
+          dest[14 + i] = 2;
+        } else if (val >= -128 && val <= 127) {
+          if (cur + 1 > maxLen) return -1;
+          dest[14 + i] = 3;
+          dest[cur] = val & 0xFF;
+          cur += 1;
+        } else if (val >= -32768 && val <= 32767) {
+          if (cur + 2 > maxLen) return -1;
+          dest[14 + i] = 4;
+          bd.setInt16(cur, val);
+          cur += 2;
+        } else if (val >= -8388608 && val <= 8388607) {
+          if (cur + 3 > maxLen) return -1;
+          dest[14 + i] = 5;
+          dest[cur] = (val >> 16) & 0xFF;
+          dest[cur + 1] = (val >> 8) & 0xFF;
+          dest[cur + 2] = val & 0xFF;
+          cur += 3;
+        } else if (val >= -2147483648 && val <= 2147483647) {
+          if (cur + 4 > maxLen) return -1;
+          dest[14 + i] = 6;
+          bd.setInt32(cur, val);
+          cur += 4;
+        } else {
+          if (cur + 8 > maxLen) return -1;
+          dest[14 + i] = 7;
+          bd.setInt64(cur, vToInt(val));
+          cur += 8;
+        }
+      } else if (val is double) {
+        cur = _encodeCompactDouble(dest, bd, 14 + i, cur, maxLen, val);
+        if (cur < 0) return -1;
+      } else if (val is bool) {
+        dest[14 + i] = val ? 10 : 9;
+      } else if (val is String) {
+        final sLen = val.length;
+        if (sLen > maxCompactTextLen || cur + sLen > maxLen) return -1;
+        bool ascii = true;
+        for (int k = 0; k < sLen; k++) {
+          final cu = val.codeUnitAt(k);
+          if (cu >= 0x80) {
+            ascii = false;
+            break;
+          }
+          dest[cur + k] = cu;
+        }
+        if (ascii) {
+          dest[14 + i] = 11 + sLen;
+          cur += sLen;
+        } else {
+          final bytes = utf8.encoder.convert(val);
+          if (bytes.length > maxCompactTextLen || cur + bytes.length > maxLen) return -1;
+          dest[14 + i] = 11 + bytes.length;
+          dest.setRange(cur, cur + bytes.length, bytes);
+          cur += bytes.length;
+        }
+      } else {
+        return -1;
+      }
+    }
+    return cur;
+  }
+
+  static int vToInt(int v) => v;
+
   static int serializeMvccRowDirect(
     Uint8List dest,
     List<DbValue> values,
@@ -30,7 +421,10 @@ class RecordSerializer {
     bd.setUint32(4, xmax);
     bd.setUint32(8, rollPtr);
 
-    // RowData starts at byte 12
+    final compactLen = _trySerializeCompactMvccDbValues(dest, bd, values);
+    if (compactLen >= 0) return compactLen;
+
+    // RowData starts at byte 12 (legacy v1 with offset table)
     final count = values.length;
     bd.setUint16(12, count);
 
@@ -169,7 +563,10 @@ class RecordSerializer {
     bd.setUint32(4, xmax);
     bd.setUint32(8, rollPtr);
 
-    // RowData starts at byte 12
+    final compactLen = _trySerializeCompactMvccRaw(dest, bd, values, colTypes);
+    if (compactLen >= 0) return compactLen;
+
+    // RowData starts at byte 12 (legacy v1 with offset table)
     final count = values.length;
     bd.setUint16(12, count);
 
@@ -396,6 +793,120 @@ class RecordSerializer {
     required int colIndex,
     required Uint8List newColBytes,
   }) {
+    final bytes = srcBytes ??
+        srcData.buffer.asUint8List(srcData.offsetInBytes, srcData.lengthInBytes);
+    if (bytes[srcOffset + 12] == compactMagic) {
+      final count = bytes[srcOffset + 13];
+      if (colIndex >= count || newColBytes.isEmpty) return -1;
+      final newTag = newColBytes[0];
+      int newSerial;
+      int newPayloadStart = 1;
+      int newPayloadLen = newColBytes.length - 1;
+      int? intVal;
+      if (newTag == 0) {
+        newSerial = 0;
+        newPayloadLen = 0;
+      } else if (newTag == 1) {
+        if (newPayloadLen != 1 &&
+            newPayloadLen != 2 &&
+            newPayloadLen != 4 &&
+            newPayloadLen != 8) {
+          return -1;
+        }
+        final vbd = ByteData.sublistView(newColBytes);
+        final v = newPayloadLen == 1
+            ? vbd.getInt8(1)
+            : newPayloadLen == 2
+                ? vbd.getInt16(1)
+                : newPayloadLen == 4
+                    ? vbd.getInt32(1)
+                    : vbd.getInt64(1);
+        intVal = v;
+        if (v == 0) {
+          newSerial = 1;
+          newPayloadLen = 0;
+        } else if (v == 1) {
+          newSerial = 2;
+          newPayloadLen = 0;
+        } else if (v >= -128 && v <= 127) {
+          newSerial = 3;
+          newPayloadLen = 1;
+        } else if (v >= -32768 && v <= 32767) {
+          newSerial = 4;
+          newPayloadLen = 2;
+        } else if (v >= -8388608 && v <= 8388607) {
+          newSerial = 5;
+          newPayloadLen = 3;
+        } else if (v >= -2147483648 && v <= 2147483647) {
+          newSerial = 6;
+          newPayloadLen = 4;
+        } else {
+          newSerial = 7;
+          newPayloadLen = 8;
+        }
+      } else if (newTag == 2 && newPayloadLen == 8) {
+        newSerial = 8;
+      } else if (newTag == 8 && newPayloadLen == 1) {
+        newSerial = newColBytes[1] != 0 ? 10 : 9;
+        newPayloadLen = 0;
+      } else if (newTag == 3 && newPayloadLen <= maxCompactTextLen) {
+        newSerial = 11 + newPayloadLen;
+      } else {
+        return -1;
+      }
+      final typesStart = srcOffset + 14;
+      final oldSerial = bytes[typesStart + colIndex];
+      final oldPayloadLen = compactSerialLen[oldSerial];
+      final destBd = identical(dest, sharedTempBuffer)
+          ? sharedTempByteData
+          : ByteData.sublistView(dest);
+      int curPayload = typesStart + count;
+      for (int i = 0; i < colIndex; i++) {
+        curPayload += compactSerialLen[bytes[typesStart + i]];
+      }
+      void writeNewPayload(int destPos) {
+        if (newTag == 1 && intVal != null) {
+          if (newSerial == 3) {
+            dest[destPos] = intVal & 0xFF;
+          } else if (newSerial == 4) {
+            destBd.setInt16(destPos, intVal);
+          } else if (newSerial == 5) {
+            dest[destPos] = (intVal >> 16) & 0xFF;
+            dest[destPos + 1] = (intVal >> 8) & 0xFF;
+            dest[destPos + 2] = intVal & 0xFF;
+          } else if (newSerial == 6) {
+            destBd.setInt32(destPos, intVal);
+          } else if (newSerial == 7) {
+            destBd.setInt64(destPos, intVal);
+          }
+        } else if (newPayloadLen > 0) {
+          dest.setRange(destPos, destPos + newPayloadLen, newColBytes, newPayloadStart);
+        }
+      }
+      if (newPayloadLen == oldPayloadLen) {
+        dest.setRange(0, srcLen, bytes, srcOffset);
+        dest[14 + colIndex] = newSerial;
+        writeNewPayload(curPayload - srcOffset);
+        return srcLen;
+      }
+      dest.setRange(0, 14 + count, bytes, srcOffset);
+      dest[14 + colIndex] = newSerial;
+      final prefixLen = curPayload - (srcOffset + 14 + count);
+      final destPayloadStart = 14 + count;
+      if (prefixLen > 0) {
+        dest.setRange(destPayloadStart, destPayloadStart + prefixLen, bytes, srcOffset + 14 + count);
+      }
+      int curDest = destPayloadStart + prefixLen;
+      writeNewPayload(curDest);
+      curDest += newPayloadLen;
+      final suffixStart = curPayload + oldPayloadLen;
+      final suffixLen = (srcOffset + srcLen) - suffixStart;
+      if (suffixLen > 0) {
+        dest.setRange(curDest, curDest + suffixLen, bytes, suffixStart);
+        curDest += suffixLen;
+      }
+      return curDest;
+    }
     final count = srcData.getUint16(srcOffset + 12);
     if (colIndex >= count) return -1;
 
@@ -406,7 +917,6 @@ class RecordSerializer {
         : (srcLen - 12);
     final oldCellLen = (srcOffset + 12 + nextRelOffset) - absOffset;
 
-    final bytes = srcBytes ?? srcData.buffer.asUint8List();
     if (newColBytes.length == oldCellLen) {
       dest.setRange(0, srcLen, bytes, srcOffset);
       final destCellOffset = 12 + relOffset;
@@ -481,6 +991,22 @@ class RecordSerializer {
     int? expectedColumnCount,
     ToastManager? toastManager,
   ]) {
+    if (recordLengthInBytes >= 2 && data.getUint8(startOffsetInBytes) == compactMagic) {
+      final bytes = data.buffer.asUint8List(data.offsetInBytes);
+      final count = bytes[startOffsetInBytes + 1];
+      final totalCols = expectedColumnCount != null && expectedColumnCount > count
+          ? expectedColumnCount
+          : count;
+      final list = List<DbValue>.filled(totalCols, const DbNull());
+      final typesStart = startOffsetInBytes + 2;
+      int off = typesStart + count;
+      for (int i = 0; i < count; i++) {
+        final serial = bytes[typesStart + i];
+        list[i] = decodeCompactCell(data, bytes, serial, off);
+        off += compactSerialLen[serial];
+      }
+      return list;
+    }
     final count = data.getUint16(startOffsetInBytes);
     final totalCols = expectedColumnCount != null && expectedColumnCount > count
         ? expectedColumnCount
@@ -561,6 +1087,17 @@ class RecordSerializer {
     ToastManager? toastManager,
   ]) {
     if (recordLengthInBytes < 2) return DbNull();
+    if (data.getUint8(startOffsetInBytes) == compactMagic) {
+      final bytes = data.buffer.asUint8List(data.offsetInBytes);
+      final count = bytes[startOffsetInBytes + 1];
+      if (colIndex >= count) return DbNull();
+      final typesStart = startOffsetInBytes + 2;
+      int off = typesStart + count;
+      for (int i = 0; i < colIndex; i++) {
+        off += compactSerialLen[bytes[typesStart + i]];
+      }
+      return decodeCompactCell(data, bytes, bytes[typesStart + colIndex], off);
+    }
     final count = data.getUint16(startOffsetInBytes);
     if (colIndex >= count) return DbNull();
 
@@ -650,7 +1187,7 @@ class SlottedPageHelper {
     final rowCount = getRowCount(page);
     final freeSpaceOffset = getFreeSpaceOffset(page);
     final recordLen = recordBytes.length;
-    final allocLen = (recordLen + 7) & ~7;
+    final allocLen = recordLen;
 
     final requiredSpace = allocLen + 4; // record + slot size (4 bytes)
     final currentSlotEnd = headerSize + rowCount * 4;
@@ -685,7 +1222,7 @@ class SlottedPageHelper {
     final data = page.byteData;
     final rowCount = getRowCount(page);
     final freeSpaceOffset = getFreeSpaceOffset(page);
-    final allocLen = (recordLen + 7) & ~7;
+    final allocLen = recordLen;
 
     final requiredSpace = allocLen + 4; // record + slot size (4 bytes)
     final currentSlotEnd = headerSize + rowCount * 4;
@@ -1011,7 +1548,7 @@ class RowTableFile {
         toastManager,
       );
 
-      final allocLen = (recordLen + 7) & ~7;
+      final allocLen = recordLen;
       final requiredSpace = allocLen + 4;
       final maxCapacity = maxPayloadSize - SlottedPageHelper.headerSize;
       if (requiredSpace > maxCapacity) {
@@ -1080,17 +1617,27 @@ class RowTableFile {
     int xmin = 0,
     int rollPtr = 0,
     bool generatePointers = true,
+    Int32List? outPageIds,
+    Int32List? outSlotIds,
   }) {
     flushActivePageSync();
+    final p = pager;
     int pageCount = cache.getActualPageCountSync(filePath);
 
-    final pointers = generatePointers ? <BTreePointer>[] : null;
+    final pointers = (generatePointers && outPageIds == null) ? <BTreePointer>[] : null;
     if (rows.isEmpty) return pointers;
 
     int currentPageId = pageCount > 0 ? pageCount - 1 : 0;
-    Page page = cache.pinPageSync(filePath, currentPageId);
-    if (pageCount == 0) {
+    final isTx = cache.isTransactionActive;
+    Page page;
+    if (pageCount == 0 && !isTx) {
+      page = cache.getOrCreateBlankPageSync(p, 0);
       SlottedPageHelper.initPage(page, maxPayloadSize);
+    } else {
+      page = cache.pinPagerPageSync(p, currentPageId);
+      if (pageCount == 0) {
+        SlottedPageHelper.initPage(page, maxPayloadSize);
+      }
     }
 
     ByteData data = page.byteData;
@@ -1117,7 +1664,7 @@ class RowTableFile {
         toastManager,
       );
 
-      final allocLen = (recordLen + 7) & ~7;
+      final allocLen = recordLen;
       final requiredSpace = allocLen + 4;
       final maxCapacity = maxPayloadSize - SlottedPageHelper.headerSize;
       if (requiredSpace > maxCapacity) {
@@ -1132,10 +1679,12 @@ class RowTableFile {
         data.setUint16(3, freeSpaceOffset);
         page.rowCount = rowCount;
         page.freeSpaceOffset = freeSpaceOffset;
-        cache.unpinPageSync(filePath, currentPageId, isDirty: pageDirty);
+        cache.unpinPage(page, isDirty: pageDirty);
 
         currentPageId++;
-        page = cache.pinPageSync(filePath, currentPageId);
+        page = !isTx
+            ? cache.getOrCreateBlankPageSync(p, currentPageId)
+            : cache.pinPagerPageSync(p, currentPageId);
         SlottedPageHelper.initPage(page, maxPayloadSize);
         data = page.byteData;
         rowCount = 0;
@@ -1156,7 +1705,10 @@ class RowTableFile {
       data.setUint16(slotOffset, newFreeSpaceOffset);
       data.setUint16(slotOffset + 2, recordLen);
 
-      if (generatePointers) {
+      if (outPageIds != null) {
+        outPageIds[r] = currentPageId;
+        outSlotIds![r] = rowCount;
+      } else if (generatePointers) {
         pointers!.add(BTreePointer(currentPageId, rowCount));
       }
 
@@ -1170,7 +1722,8 @@ class RowTableFile {
     data.setUint16(3, freeSpaceOffset);
     page.rowCount = rowCount;
     page.freeSpaceOffset = freeSpaceOffset;
-    cache.unpinPageSync(filePath, currentPageId, isDirty: pageDirty);
+    cache.unpinPage(page, isDirty: pageDirty);
+    p.updatePageCountAfterBulkBuildSync(currentPageId + 1);
     return pointers;
   }
 
@@ -1240,6 +1793,41 @@ class RowTableFile {
     int? expectedColumnCount,
   ]) {
     if (colIndexes.isEmpty) return const <DbValue>[];
+    if (rowLength >= 2 && data.getUint8(rowStart) == RecordSerializer.compactMagic) {
+      final bytes = data.buffer.asUint8List(data.offsetInBytes);
+      final count = bytes[rowStart + 1];
+      final targetCount = expectedColumnCount ?? count;
+      final List<DbValue> list =
+          (reuseList != null && reuseList.length == targetCount)
+              ? reuseList
+              : List<DbValue>.filled(targetCount, const DbNull());
+      final typesStart = rowStart + 2;
+      final payloadStart = typesStart + count;
+      int prevCol = 0;
+      int off = payloadStart;
+      for (int i = 0; i < colIndexes.length; i++) {
+        final colIdx = colIndexes[i];
+        if (colIdx < count) {
+          if (colIdx < prevCol) {
+            prevCol = 0;
+            off = payloadStart;
+          }
+          while (prevCol < colIdx) {
+            off += RecordSerializer.compactSerialLen[bytes[typesStart + prevCol]];
+            prevCol++;
+          }
+          list[colIdx] = RecordSerializer.decodeCompactCell(
+            data,
+            bytes,
+            bytes[typesStart + colIdx],
+            off,
+          );
+        } else if (colIdx < targetCount) {
+          list[colIdx] = const DbNull();
+        }
+      }
+      return list;
+    }
     final count = data.getUint16(rowStart);
     final targetCount = expectedColumnCount ?? count;
     final List<DbValue> list;
@@ -1311,6 +1899,39 @@ class RowTableFile {
   ]) {
     if (colIndexes.isEmpty) return const <DbValue>[];
     final data = ByteData.sublistView(recordBytes);
+    if (recordBytes.length >= 2 && recordBytes[0] == RecordSerializer.compactMagic) {
+      final count = recordBytes[1];
+      final targetCount = expectedColumnCount ?? count;
+      final List<DbValue> list;
+      if (reuseList != null && reuseList.length == targetCount) {
+        list = reuseList;
+        list.fillRange(0, targetCount, const DbNull());
+      } else {
+        list = List<DbValue>.filled(targetCount, const DbNull());
+      }
+      final payloadStart = 2 + count;
+      int prevCol = 0;
+      int off = payloadStart;
+      for (final colIdx in colIndexes) {
+        if (colIdx < count) {
+          if (colIdx < prevCol) {
+            prevCol = 0;
+            off = payloadStart;
+          }
+          while (prevCol < colIdx) {
+            off += RecordSerializer.compactSerialLen[recordBytes[2 + prevCol]];
+            prevCol++;
+          }
+          list[colIdx] = RecordSerializer.decodeCompactCell(
+            data,
+            recordBytes,
+            recordBytes[2 + colIdx],
+            off,
+          );
+        }
+      }
+      return list;
+    }
     final count = data.getUint16(0);
     final targetCount = expectedColumnCount ?? count;
     List<DbValue> list;

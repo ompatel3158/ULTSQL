@@ -427,16 +427,19 @@ List<String> _tokenizeAndStemUnicode(String text) {
   return stemmed;
 }
 
-List<String> tokenizeAndStem(String text) {
+void _tokenizeAndStemForEach(String text, void Function(String term) onTerm) {
   final len = text.length;
-  final List<String> stemmed = [];
   int start = -1;
   bool hasUpper = false;
   for (int i = 0; i <= len; i++) {
     if (i < len) {
       final c = text.codeUnitAt(i);
       if (c > 127) {
-        return _tokenizeAndStemUnicode(text);
+        final list = _tokenizeAndStemUnicode(text);
+        for (int k = 0; k < list.length; k++) {
+          onTerm(list[k]);
+        }
+        return;
       }
       final isLower = c >= 97 && c <= 122;
       final isUpper = c >= 65 && c <= 90;
@@ -466,11 +469,16 @@ List<String> tokenizeAndStem(String text) {
           _stemCache[t] = stemmedWord;
         }
         if (stemmedWord.isNotEmpty) {
-          stemmed.add(stemmedWord);
+          onTerm(stemmedWord);
         }
       }
     }
   }
+}
+
+List<String> tokenizeAndStem(String text) {
+  final List<String> stemmed = [];
+  _tokenizeAndStemForEach(text, stemmed.add);
   return stemmed;
 }
 
@@ -491,6 +499,10 @@ class FtsIndex {
   final Uint8List? authKey;
   final Map<String, List<FtsPosting>> index = {};
   final Map<String, Set<int>> _postingKeys = {};
+  final Map<String, int> _postingLastKey = {};
+  final Map<String, bool> _postingSorted = {};
+  final Map<String, int> _termDocEpoch = {};
+  int _docEpoch = 0;
 
   FtsIndex({
     required this.indexPath,
@@ -571,34 +583,56 @@ class FtsIndex {
       int pos = 12;
       index.clear();
       _postingKeys.clear();
+      _postingLastKey.clear();
+      _postingSorted.clear();
+      _termDocEpoch.clear();
+      _docEpoch = 0;
       for (int i = 0; i < termCount; i++) {
         if (pos + 6 > plain.length) break;
         final tLen = bd.getUint16(pos, Endian.little);
         final pCount = bd.getUint32(pos + 2, Endian.little);
         pos += 6;
         if (pos + tLen + pCount * 6 > plain.length) break;
-        final term = utf8.decode(plain.sublist(pos, pos + tLen));
+        final term = utf8.decode(Uint8List.sublistView(plain, pos, pos + tLen));
         pos += tLen;
         final list = <FtsPosting>[];
+        bool sorted = true;
+        int prevKey = -1;
         for (int j = 0; j < pCount; j++) {
-          list.add(
-            FtsPosting(
-              bd.getUint32(pos, Endian.little),
-              bd.getUint16(pos + 4, Endian.little),
-            ),
-          );
+          final pg = bd.getUint32(pos, Endian.little);
+          final sl = bd.getUint16(pos + 4, Endian.little);
           pos += 6;
+          final k = _packPostingKey(pg, sl);
+          if (k <= prevKey) sorted = false;
+          prevKey = k;
+          list.add(FtsPosting(pg, sl));
         }
         index[term] = list;
+        _postingLastKey[term] = prevKey;
+        _postingSorted[term] = sorted;
       }
       return;
     }
     final data = json.decode(utf8.decode(plain)) as Map<String, dynamic>;
     index.clear();
     _postingKeys.clear();
+    _postingLastKey.clear();
+    _postingSorted.clear();
+    _termDocEpoch.clear();
+    _docEpoch = 0;
     data.forEach((term, postingsList) {
-      index[term] =
+      final list =
           (postingsList as List).map((p) => FtsPosting.fromJson(p)).toList();
+      bool sorted = true;
+      int prevKey = -1;
+      for (int i = 0; i < list.length; i++) {
+        final k = _packPostingKey(list[i].pageId, list[i].slotId);
+        if (k <= prevKey) sorted = false;
+        prevKey = k;
+      }
+      index[term] = list;
+      _postingLastKey[term] = prevKey;
+      _postingSorted[term] = sorted;
     });
   }
 
@@ -657,16 +691,74 @@ class FtsIndex {
   }
 
   void addDocumentSync(String text, int pageId, int slotId) {
-    final uniqueTerms = tokenizeAndStem(text).toSet();
     final key = _packPostingKey(pageId, slotId);
-    for (final term in uniqueTerms) {
-      final list = index.putIfAbsent(term, () => []);
+    _docEpoch++;
+    if (_docEpoch >= 0x7FFFFFFF) {
+      _termDocEpoch.clear();
+      _docEpoch = 1;
+    }
+    final epoch = _docEpoch;
+    _tokenizeAndStemForEach(text, (term) {
+      if (_termDocEpoch[term] == epoch) return;
+      _termDocEpoch[term] = epoch;
+      final list = index[term];
+      if (list == null) {
+        index[term] = [FtsPosting(pageId, slotId)];
+        _postingLastKey[term] = key;
+        _postingSorted[term] = true;
+        return;
+      }
+      final lastKey = _postingLastKey[term] ?? -1;
+      if (_postingSorted[term] == true && key > lastKey) {
+        list.add(FtsPosting(pageId, slotId));
+        _postingLastKey[term] = key;
+        return;
+      }
+      if (key == lastKey) return;
+      _postingSorted[term] = false;
       final keys = _keysForTerm(term, list);
       if (keys.add(key)) {
         list.add(FtsPosting(pageId, slotId));
+        if (key > lastKey) _postingLastKey[term] = key;
+      }
+    });
+    if (autoSave) saveSync();
+  }
+
+  /// Galloping (exponential + binary) search in a strictly ascending posting list.
+  static int _findSortedPosting(List<FtsPosting> list, int lo, int targetKey) {
+    final n = list.length;
+    if (lo >= n) return -n - 1;
+    final p0 = list[lo];
+    final k0 = _packPostingKey(p0.pageId, p0.slotId);
+    if (k0 == targetKey) return lo;
+    if (k0 > targetKey) return -lo - 1;
+    int step = 1;
+    int hi = lo + step;
+    while (hi < n) {
+      final p = list[hi];
+      final k = _packPostingKey(p.pageId, p.slotId);
+      if (k == targetKey) return hi;
+      if (k > targetKey) break;
+      lo = hi;
+      step <<= 1;
+      hi = lo + step;
+    }
+    if (hi >= n) hi = n - 1;
+    int l = lo + 1;
+    int r = hi;
+    while (l <= r) {
+      final mid = (l + r) >> 1;
+      final p = list[mid];
+      final k = _packPostingKey(p.pageId, p.slotId);
+      if (k == targetKey) return mid;
+      if (k < targetKey) {
+        l = mid + 1;
+      } else {
+        r = mid - 1;
       }
     }
-    if (autoSave) saveSync();
+    return -l - 1;
   }
 
   List<FtsPosting> searchSync(String query) {
@@ -674,19 +766,49 @@ class FtsIndex {
     if (terms.isEmpty) return [];
 
     final entries = <(String, List<FtsPosting>)>[];
+    bool allSorted = true;
     for (final term in terms) {
       final postings = index[term];
       if (postings == null || postings.isEmpty) {
         return [];
       }
+      if (_postingSorted[term] != true) allSorted = false;
       entries.add((term, postings));
     }
     if (entries.length == 1) {
       return List<FtsPosting>.from(entries[0].$2);
     }
-    // Intersect smallest (rarest) posting list against cached packed-key sets.
+    // Intersect smallest (rarest) posting list first.
     entries.sort((a, b) => a.$2.length.compareTo(b.$2.length));
     final smallest = entries[0].$2;
+    if (allSorted) {
+      final otherLists = <List<FtsPosting>>[
+        for (int i = 1; i < entries.length; i++) entries[i].$2,
+      ];
+      final cursors = List<int>.filled(otherLists.length, 0);
+      final results = <FtsPosting>[];
+      for (int i = 0; i < smallest.length; i++) {
+        final p = smallest[i];
+        final key = _packPostingKey(p.pageId, p.slotId);
+        bool matchedAll = true;
+        for (int s = 0; s < otherLists.length; s++) {
+          final pos = _findSortedPosting(otherLists[s], cursors[s], key);
+          if (pos >= 0) {
+            cursors[s] = pos + 1;
+          } else {
+            final nextIdx = -pos - 1;
+            if (nextIdx >= otherLists[s].length) {
+              return results;
+            }
+            cursors[s] = nextIdx;
+            matchedAll = false;
+            break;
+          }
+        }
+        if (matchedAll) results.add(p);
+      }
+      return results;
+    }
     final otherSets = <Set<int>>[
       for (int i = 1; i < entries.length; i++)
         _keysForTerm(entries[i].$1, entries[i].$2),

@@ -195,13 +195,24 @@ class Collection {
       int nextPageId = -1;
       try {
         int keyCount = page.byteData.getUint16(2);
+        final isCompact = page.byteData.getUint8(0) == BTreeIndex.compactPageType;
         int i = 0;
         while (i < keyCount) {
-          final k = page.byteData.getFloat64(4 + i * 8);
+          final double k = isCompact
+              ? page.byteData.getInt32(4 + i * 4).toDouble()
+              : page.byteData.getFloat64(4 + i * 8);
           if (k == dKey) {
             foundKeyInPage = true;
-            final pId = page.byteData.getInt32(btree.pageIdOffset + i * 4);
-            final sId = page.byteData.getUint16(btree.slotIdOffset + i * 2);
+            final int pId;
+            final int sId;
+            if (isCompact) {
+              final packed = page.byteData.getUint32(BTreeIndex.compactPtrOffset + i * 4);
+              pId = packed >>> BTreeIndex.compactSlotBits;
+              sId = packed & BTreeIndex.compactSlotMask;
+            } else {
+              pId = page.byteData.getInt32(btree.pageIdOffset + i * 4);
+              sId = page.byteData.getUint16(btree.slotIdOffset + i * 2);
+            }
             final ptr = BTreePointer(pId, sId);
 
             bool isStale = false;
@@ -215,15 +226,25 @@ class Collection {
             }
 
             if (isStale) {
-              for (int j = i; j < keyCount - 1; j++) {
-                final nextKey = page.byteData.getFloat64(4 + (j + 1) * 8);
-                page.byteData.setFloat64(4 + j * 8, nextKey);
-                final nextPId =
-                    page.byteData.getInt32(btree.pageIdOffset + (j + 1) * 4);
-                page.byteData.setInt32(btree.pageIdOffset + j * 4, nextPId);
-                final nextSId =
-                    page.byteData.getUint16(btree.slotIdOffset + (j + 1) * 2);
-                page.byteData.setUint16(btree.slotIdOffset + j * 2, nextSId);
+              if (isCompact) {
+                for (int j = i; j < keyCount - 1; j++) {
+                  page.byteData.setInt32(4 + j * 4, page.byteData.getInt32(4 + (j + 1) * 4));
+                  page.byteData.setUint32(
+                    BTreeIndex.compactPtrOffset + j * 4,
+                    page.byteData.getUint32(BTreeIndex.compactPtrOffset + (j + 1) * 4),
+                  );
+                }
+              } else {
+                for (int j = i; j < keyCount - 1; j++) {
+                  final nextKey = page.byteData.getFloat64(4 + (j + 1) * 8);
+                  page.byteData.setFloat64(4 + j * 8, nextKey);
+                  final nextPId =
+                      page.byteData.getInt32(btree.pageIdOffset + (j + 1) * 4);
+                  page.byteData.setInt32(btree.pageIdOffset + j * 4, nextPId);
+                  final nextSId =
+                      page.byteData.getUint16(btree.slotIdOffset + (j + 1) * 2);
+                  page.byteData.setUint16(btree.slotIdOffset + j * 2, nextSId);
+                }
               }
               keyCount--;
               page.byteData.setUint16(2, keyCount);
@@ -236,7 +257,9 @@ class Collection {
           }
           i++;
         }
-        nextPageId = page.byteData.getInt32(btree.siblingOffset);
+        nextPageId = page.byteData.getInt32(
+          isCompact ? BTreeIndex.compactSiblingOffset : btree.siblingOffset,
+        );
       } finally {
         db.cache.unpinPageSync(btree.indexPath, currentPageId, isDirty: isDirty);
       }

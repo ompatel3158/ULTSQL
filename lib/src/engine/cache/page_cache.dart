@@ -1,4 +1,5 @@
 import 'crc32.dart';
+import 'package:crypto/crypto.dart';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:convert';
@@ -12,6 +13,8 @@ import 'engine_config.dart';
 export 'crypto_security.dart';
 
 final Uint8List _sharedFlushBuffer = Uint8List(256 * 4096);
+Uint8List _sharedWalCommitBuffer = Uint8List(256 * 4200);
+ByteData _sharedWalCommitBd = ByteData.sublistView(_sharedWalCommitBuffer);
 
 class PageKey {
   String filePath;
@@ -46,9 +49,11 @@ class Pager {
   Uint8List? _fileAuthKey;
   Uint8List? _lastMasterEncRef;
   AesCtr? _fileAesCtr;
+  Hmac? _fileHmac;
   late final String _fileDomain;
   AuthEnvelopeMode authEnvelopeMode = AuthEnvelopeMode.inPage;
   late final bool _isMemoryMode;
+  bool get isMemoryMode => _isMemoryMode;
   final Map<int, Uint8List> _memoryPages = {};
   final Map<int, Uint8List> _memoryAuthTags = {};
   final Map<int, Uint8List> _memoryIvs = {};
@@ -104,6 +109,7 @@ class Pager {
       _fileEncKey = CryptoSecurity.deriveSubkey(encKey, 'page_enc:$_fileDomain');
       _fileAuthKey = CryptoSecurity.deriveSubkey(macKey, 'page_auth:$_fileDomain');
       _fileAesCtr = AesCtr(_fileEncKey!);
+      _fileHmac = Hmac(sha256, _fileAuthKey!);
       _recoverPendingPageJournalSync();
     }
   }
@@ -253,6 +259,7 @@ class Pager {
   void wipeKeys({bool clearMasterRefs = true}) {
     _fileAesCtr?.wipe();
     _fileAesCtr = null;
+    _fileHmac = null;
     if (_fileEncKey != null) {
       CryptoSecurity.wipe(_fileEncKey!);
       _fileEncKey = null;
@@ -408,9 +415,9 @@ class Pager {
             );
           }
           if (authKey != null) {
-            final tag = buffer.sublist(4064, 4096);
+            final tag = Uint8List.sublistView(buffer, 4064, 4096);
             if (!CryptoSecurity.verifyPageHmacWithIv(
-                _fileAuthKey!, pageId, iv, payload, tag)) {
+                _fileAuthKey!, pageId, iv, payload, tag, _fileHmac)) {
               throw DatabaseIntegrityException(
                 "Cryptographic verification failed: page data has been tampered with or corrupted",
                 pageId: pageId,
@@ -485,9 +492,9 @@ class Pager {
           final payload =
               Uint8List.view(buffer.buffer, buffer.offsetInBytes, 4064);
           if (authKey != null) {
-            final tag = buffer.sublist(4064, 4096);
+            final tag = Uint8List.sublistView(buffer, 4064, 4096);
             if (!CryptoSecurity.verifyPageHmacWithIv(
-                _fileAuthKey!, pageId, iv, payload, tag)) {
+                _fileAuthKey!, pageId, iv, payload, tag, _fileHmac)) {
               throw DatabaseIntegrityException(
                 "Cryptographic verification failed: disk data has been tampered with or corrupted",
                 pageId: pageId,
@@ -576,7 +583,7 @@ class Pager {
         _fileAesCtr!.cryptWithIv(iv, payload);
         if (authKey != null) {
           final tag = CryptoSecurity.computePageHmacWithIv(
-              _fileAuthKey!, pageId, iv, payload);
+              _fileAuthKey!, pageId, iv, payload, _fileHmac);
           encryptedBuffer.setRange(4064, 4096, tag);
         }
       } else {
@@ -584,7 +591,7 @@ class Pager {
         if (authKey != null) {
           companionTags = [
             CryptoSecurity.computePageHmacWithIv(
-                _fileAuthKey!, pageId, iv, encryptedBuffer),
+                _fileAuthKey!, pageId, iv, encryptedBuffer, _fileHmac),
           ];
         }
       }
@@ -597,6 +604,24 @@ class Pager {
     } else {
       _file!.writeFromSync(buffer);
     }
+  }
+
+  /// Reads up to [maxPages] contiguous unencrypted disk pages starting at
+  /// [startPageId] into [buffer] in a single seek+read syscall.
+  /// Returns the number of full pages read, or 0 for encrypted/memory pagers.
+  int readPagesContiguousSync(int startPageId, int maxPages, Uint8List buffer) {
+    if (_isMemoryMode || encryptionKey != null || maxPages <= 0) return 0;
+    final totalPages = getPageCountSync();
+    if (startPageId >= totalPages) return 0;
+    final avail = totalPages - startPageId;
+    final toRead = maxPages < avail ? maxPages : avail;
+    final byteCount = toRead * pageSize;
+    if (byteCount > buffer.length) return 0;
+    _ensureOpenSync();
+    if (_file == null) return 0;
+    _file!.setPositionSync(startPageId * pageSize);
+    final bytesRead = _file!.readIntoSync(buffer, 0, byteCount);
+    return bytesRead ~/ pageSize;
   }
 
   void writePagesContiguousSync(int startPageId, Uint8List combinedBuffer) {
@@ -641,7 +666,7 @@ class Pager {
           _fileAesCtr!.cryptWithIv(iv, payload);
           if (authKey != null) {
             final tag = CryptoSecurity.computePageHmacWithIv(
-                _fileAuthKey!, curPageId, iv, payload);
+                _fileAuthKey!, curPageId, iv, payload, _fileHmac);
             encryptedBuffer.setRange(
               i * pageSize + 4064,
               (i + 1) * pageSize,
@@ -658,7 +683,7 @@ class Pager {
           if (companionTags != null) {
             companionTags.add(
               CryptoSecurity.computePageHmacWithIv(
-                  _fileAuthKey!, curPageId, iv, pageView),
+                  _fileAuthKey!, curPageId, iv, pageView, _fileHmac),
             );
           }
         }
@@ -955,6 +980,7 @@ class PageCache {
   final MvccTransactionManager mvccTxManager = MvccTransactionManager();
 
   bool get isTransactionActive => _txState != null;
+  int rollbackGeneration = 0;
 
   bool useWal;
   late EngineConfig config;
@@ -1519,68 +1545,156 @@ class PageCache {
           dbDirectory != ':memory:' &&
           !identical(0, 0.0)) {
         if (_txState!.modifiedPages.isNotEmpty) {
-          final walBuilder = BytesBuilder(copy: false);
-          if (_txState!.catalogBackup != null && !_txState!.startLogged) {
-            walBuilder.addByte(1); // START_TX (catalog backup)
-            final catalogJson = _txState!.catalogBackup as Map<String, dynamic>;
-            final jsonBytes = utf8.encode(json.encode(catalogJson));
-            final header = ByteData(4)..setUint32(0, jsonBytes.length, Endian.big);
-            walBuilder.add(header.buffer.asUint8List());
-            walBuilder.add(jsonBytes);
-            final crc = Crc32.compute(jsonBytes);
-            final crcBytes = ByteData(4)..setUint32(0, crc, Endian.big);
-            walBuilder.add(crcBytes.buffer.asUint8List());
-            _txState!.startLogged = true;
-          }
-          // Write remaining dirty pages to WAL in a single sequential buffer (REDO-only frame)
-          for (final key in _txState!.modifiedPages) {
-            final page = _cache[key];
-            if (page != null && page.isDirty && !_txState!.loggedPages.contains(key)) {
-              final afterData = page.data;
-              final pathBytes = _encodedPathsCache.putIfAbsent(
-                key.filePath,
-                () => Uint8List.fromList(utf8.encode(key.filePath)),
-              );
-              if (encryptionKey != null) {
-                final ivAfter = CryptoSecurity.generateIv(16);
-                final encAfter = Uint8List.fromList(afterData);
-                _cryptPageDataWithIv(ivAfter, encAfter);
-                walBuilder.addByte(7); // ENCRYPTED_REDO_PAGE_RECORD
-                final header = ByteData(8)
-                  ..setUint32(0, pathBytes.length, Endian.big)
-                  ..setUint32(4, key.pageId, Endian.big);
-                walBuilder.add(header.buffer.asUint8List());
-                walBuilder.add(pathBytes);
-                walBuilder.add(ivAfter);
-                walBuilder.add(encAfter);
-                final crcBuf = BytesBuilder(copy: false)
-                  ..add(ivAfter)
-                  ..add(encAfter);
-                final crc = Crc32.compute(crcBuf.takeBytes());
-                final crcBytes = ByteData(4)..setUint32(0, crc, Endian.big);
-                walBuilder.add(crcBytes.buffer.asUint8List());
-              } else {
-                walBuilder.addByte(4); // REDO_PAGE_RECORD
-                final header = ByteData(8)
-                  ..setUint32(0, pathBytes.length, Endian.big)
-                  ..setUint32(4, key.pageId, Endian.big);
-                walBuilder.add(header.buffer.asUint8List());
-                walBuilder.add(pathBytes);
-                walBuilder.add(afterData);
-                final crc = Crc32.compute(afterData);
-                final crcBytes = ByteData(4)..setUint32(0, crc, Endian.big);
-                walBuilder.add(crcBytes.buffer.asUint8List());
+          if (encryptionKey == null) {
+            final estBytes = 1024 + _txState!.modifiedPages.length * (pageSize + 128);
+            if (_sharedWalCommitBuffer.length < estBytes) {
+              int nextLen = _sharedWalCommitBuffer.length;
+              while (nextLen < estBytes) {
+                nextLen <<= 1;
               }
-              _txState!.loggedPages.add(key);
+              _sharedWalCommitBuffer = Uint8List(nextLen);
+              _sharedWalCommitBd = ByteData.sublistView(_sharedWalCommitBuffer);
             }
-          }
-          walBuilder.addByte(3); // COMMIT_TX
-          _ensureWalOpenSync();
-          if (_walFile != null) {
-            final walBytes = walBuilder.takeBytes();
-            _walFile!.writeFromSync(walBytes);
-            _walFile!.flushSync();
-            _walBytesSinceCheckpoint += walBytes.length;
+            var walBuf = _sharedWalCommitBuffer;
+            var walBd = _sharedWalCommitBd;
+            int pos = 0;
+            void ensureCap(int extra) {
+              if (pos + extra > walBuf.length) {
+                int nextLen = walBuf.length;
+                while (nextLen < pos + extra) {
+                  nextLen <<= 1;
+                }
+                final grown = Uint8List(nextLen)..setRange(0, pos, walBuf);
+                _sharedWalCommitBuffer = grown;
+                _sharedWalCommitBd = ByteData.sublistView(grown);
+                walBuf = grown;
+                walBd = _sharedWalCommitBd;
+              }
+            }
+            if (_txState!.catalogBackup != null && !_txState!.startLogged) {
+              final catalogJson = _txState!.catalogBackup as Map<String, dynamic>;
+              final jsonBytes = utf8.encode(json.encode(catalogJson));
+              ensureCap(1 + 4 + jsonBytes.length + 4);
+              walBuf[pos++] = 1; // START_TX (catalog backup)
+              walBd.setUint32(pos, jsonBytes.length, Endian.big);
+              pos += 4;
+              walBuf.setRange(pos, pos + jsonBytes.length, jsonBytes);
+              pos += jsonBytes.length;
+              final crc = Crc32.compute(jsonBytes);
+              walBd.setUint32(pos, crc, Endian.big);
+              pos += 4;
+              _txState!.startLogged = true;
+            }
+            // Write remaining dirty pages directly into a single reusable buffer (REDO-only frame)
+            for (final key in _txState!.modifiedPages) {
+              final page = _cache[key];
+              if (page != null && page.isDirty && !_txState!.loggedPages.contains(key)) {
+                final afterData = page.data;
+                final pathBytes = _encodedPathsCache.putIfAbsent(
+                  key.filePath,
+                  () => Uint8List.fromList(utf8.encode(key.filePath)),
+                );
+                ensureCap(1 + 8 + pathBytes.length + afterData.length + 4);
+                walBuf[pos++] = 4; // REDO_PAGE_RECORD
+                walBd.setUint32(pos, pathBytes.length, Endian.big);
+                walBd.setUint32(pos + 4, key.pageId, Endian.big);
+                pos += 8;
+                walBuf.setRange(pos, pos + pathBytes.length, pathBytes);
+                pos += pathBytes.length;
+                walBuf.setRange(pos, pos + afterData.length, afterData);
+                pos += afterData.length;
+                final crc = Crc32.compute(afterData);
+                walBd.setUint32(pos, crc, Endian.big);
+                pos += 4;
+                _txState!.loggedPages.add(key);
+              }
+            }
+            ensureCap(1);
+            walBuf[pos++] = 3; // COMMIT_TX
+            _ensureWalOpenSync();
+            if (_walFile != null) {
+              _walFile!.writeFromSync(Uint8List.sublistView(walBuf, 0, pos));
+              _walFile!.flushSync();
+              _walBytesSinceCheckpoint += pos;
+            }
+          } else {
+            final estBytes = 1024 + _txState!.modifiedPages.length * (pageSize + 160);
+            if (_sharedWalCommitBuffer.length < estBytes) {
+              int nextLen = _sharedWalCommitBuffer.length;
+              while (nextLen < estBytes) {
+                nextLen <<= 1;
+              }
+              _sharedWalCommitBuffer = Uint8List(nextLen);
+              _sharedWalCommitBd = ByteData.sublistView(_sharedWalCommitBuffer);
+            }
+            var walBuf = _sharedWalCommitBuffer;
+            var walBd = _sharedWalCommitBd;
+            int pos = 0;
+            void ensureCap(int extra) {
+              if (pos + extra > walBuf.length) {
+                int nextLen = walBuf.length;
+                while (nextLen < pos + extra) {
+                  nextLen <<= 1;
+                }
+                final grown = Uint8List(nextLen)..setRange(0, pos, walBuf);
+                _sharedWalCommitBuffer = grown;
+                _sharedWalCommitBd = ByteData.sublistView(grown);
+                walBuf = grown;
+                walBd = _sharedWalCommitBd;
+              }
+            }
+            if (_txState!.catalogBackup != null && !_txState!.startLogged) {
+              final catalogJson = _txState!.catalogBackup as Map<String, dynamic>;
+              final jsonBytes = utf8.encode(json.encode(catalogJson));
+              ensureCap(1 + 4 + jsonBytes.length + 4);
+              walBuf[pos++] = 1; // START_TX (catalog backup)
+              walBd.setUint32(pos, jsonBytes.length, Endian.big);
+              pos += 4;
+              walBuf.setRange(pos, pos + jsonBytes.length, jsonBytes);
+              pos += jsonBytes.length;
+              walBd.setUint32(pos, Crc32.compute(jsonBytes), Endian.big);
+              pos += 4;
+              _txState!.startLogged = true;
+            }
+            for (final key in _txState!.modifiedPages) {
+              final page = _cache[key];
+              if (page != null && page.isDirty && !_txState!.loggedPages.contains(key)) {
+                final afterData = page.data;
+                final pathBytes = _encodedPathsCache.putIfAbsent(
+                  key.filePath,
+                  () => Uint8List.fromList(utf8.encode(key.filePath)),
+                );
+                final ivAfter = CryptoSecurity.generateIv(16);
+                ensureCap(1 + 8 + pathBytes.length + ivAfter.length + afterData.length + 4);
+                walBuf[pos++] = 7; // ENCRYPTED_REDO_PAGE_RECORD
+                walBd.setUint32(pos, pathBytes.length, Endian.big);
+                walBd.setUint32(pos + 4, key.pageId, Endian.big);
+                pos += 8;
+                walBuf.setRange(pos, pos + pathBytes.length, pathBytes);
+                pos += pathBytes.length;
+                final crcStart = pos;
+                walBuf.setRange(pos, pos + ivAfter.length, ivAfter);
+                pos += ivAfter.length;
+                walBuf.setRange(pos, pos + afterData.length, afterData);
+                _cryptPageDataWithIv(
+                  ivAfter,
+                  Uint8List.sublistView(walBuf, pos, pos + afterData.length),
+                );
+                pos += afterData.length;
+                final crc = Crc32.compute(walBuf, crcStart, ivAfter.length + afterData.length);
+                walBd.setUint32(pos, crc, Endian.big);
+                pos += 4;
+                _txState!.loggedPages.add(key);
+              }
+            }
+            ensureCap(1);
+            walBuf[pos++] = 3; // COMMIT_TX
+            _ensureWalOpenSync();
+            if (_walFile != null) {
+              _walFile!.writeFromSync(Uint8List.sublistView(walBuf, 0, pos));
+              _walFile!.flushSync();
+              _walBytesSinceCheckpoint += pos;
+            }
           }
         }
       }
@@ -1648,6 +1762,7 @@ class PageCache {
     }
 
     flushAllSync();
+    rollbackGeneration++;
     _txState = null;
     _walBytesSinceCheckpoint = 0;
 
@@ -1686,13 +1801,14 @@ class PageCache {
     final pageData = <PageKey, Uint8List>{};
 
     for (final pager in _pagers.values) {
-      final count = pager.getPageCountSync();
+      final diskCount = pager.getPageCountSync();
+      final count = getActualPageCountSync(pager.filePath);
       pageCounts[pager.filePath] = count;
       for (int p = 0; p < count; p++) {
         final key = PageKey(pager.filePath, p);
         if (_cache.containsKey(key)) {
           pageData[key] = Uint8List.fromList(_cache[key]!.data);
-        } else {
+        } else if (p < diskCount) {
           final data = Uint8List(pageSize);
           pager.readPageSync(p, data);
           pageData[key] = data;
@@ -1739,7 +1855,7 @@ class PageCache {
     // 2. Truncate files that grew since savepoint
     sv.pageCounts.forEach((filePath, originalCount) {
       final pager = getOrCreatePager(filePath);
-      final currentCount = pager.getPageCountSync();
+      final currentCount = getActualPageCountSync(filePath);
       if (currentCount > originalCount) {
         final keysToRemove = <PageKey>[];
         _cache.forEach((key, _) {
@@ -1769,6 +1885,7 @@ class PageCache {
       }
     }
     flushAllSync();
+    rollbackGeneration++;
   }
 
   void releaseSavepoint(String name) {

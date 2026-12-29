@@ -1552,6 +1552,11 @@ class QueryPlanner {
       }
     }
 
+    // Row-Level Security (RLS) policy columns
+    for (final policy in schema.policies) {
+      _collectVariables(policy.condition, referencedNames);
+    }
+
     final tableAlias = stmt.tableAlias?.toLowerCase();
     final indexes = <int>{};
     for (final name in referencedNames) {
@@ -1607,6 +1612,9 @@ class QueryPlanner {
     }
     if (stmt.havingCondition != null) {
       _collectVariables(stmt.havingCondition!, referencedNames);
+    }
+    for (final policy in joinSchema.policies) {
+      _collectVariables(policy.condition, referencedNames);
     }
 
     final joinAlias = join.alias?.toLowerCase();
