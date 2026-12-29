@@ -42,6 +42,14 @@ jobs:
           test/crdt_and_fdw_test.dart
           test/crdt_sync_test.dart
           test/cybersecurity_tamper_test.dart
+      - name: Build & Test Native C Shared Library (.dylib)
+        run: |
+          mkdir -p /tmp/ultsql_cbuild
+          dart compile exe bin/ultsql_ffi_worker.dart -o /tmp/ultsql_cbuild/ultsql_ffi_worker
+          cmake -S bindings/cpp -B /tmp/ultsql_cbuild/cmake
+          cmake --build /tmp/ultsql_cbuild/cmake
+          cp /tmp/ultsql_cbuild/ultsql_ffi_worker /tmp/ultsql_cbuild/cmake/
+          /tmp/ultsql_cbuild/cmake/test_ultsql_c /tmp/ultsql_cbuild/plain_db /tmp/ultsql_cbuild/enc_db
           test/data_masking_audit_test.dart
           test/database_locking_test.dart
           test/dcl_test.dart
@@ -108,6 +116,15 @@ jobs:
           test/web_compatibility_test.dart
           test/window_functions_test.dart
 
+      - name: Build & Test Native C Shared Library (.so)
+        run: |
+          mkdir -p /tmp/ultsql_cbuild
+          dart compile exe bin/ultsql_ffi_worker.dart -o /tmp/ultsql_cbuild/ultsql_ffi_worker
+          cmake -S bindings/cpp -B /tmp/ultsql_cbuild/cmake
+          cmake --build /tmp/ultsql_cbuild/cmake
+          cp /tmp/ultsql_cbuild/ultsql_ffi_worker /tmp/ultsql_cbuild/cmake/
+          /tmp/ultsql_cbuild/cmake/test_ultsql_c /tmp/ultsql_cbuild/plain_db /tmp/ultsql_cbuild/enc_db
+
   test-windows:
     runs-on: windows-latest
     timeout-minutes: 15
@@ -132,6 +149,18 @@ jobs:
           test/audit_verification_test.dart
           test/pg_wire_server_test.dart
           test/cybersecurity_tamper_test.dart
+
+      - name: Build & Test Native C Shared Library (.dll)
+        shell: powershell
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'ultsql_cbuild'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          dart compile exe bin/ultsql_ffi_worker.dart -o "$out\ultsql_ffi_worker.exe"
+          cmake -S bindings/cpp -B "$out\cmake"
+          cmake --build "$out\cmake" --config Release
+          $binDir = if (Test-Path "$out\cmake\Release\test_ultsql_c.exe") { "$out\cmake\Release" } else { "$out\cmake" }
+          Copy-Item -Force "$out\ultsql_ffi_worker.exe" "$binDir\ultsql_ffi_worker.exe"
+          & "$binDir\test_ultsql_c.exe" "$out\plain_db" "$out\enc_db"
 
       - name: Compile CLI executable
         run: dart compile exe bin/ultsql_cli.dart -o bin/ultsql.exe
@@ -170,3 +199,11 @@ jobs:
           test/audit_verification_test.dart
           test/pg_wire_server_test.dart
           test/cybersecurity_tamper_test.dart
+      - name: Build & Test Native C Shared Library (.dylib)
+        run: |
+          mkdir -p /tmp/ultsql_cbuild
+          dart compile exe bin/ultsql_ffi_worker.dart -o /tmp/ultsql_cbuild/ultsql_ffi_worker
+          cmake -S bindings/cpp -B /tmp/ultsql_cbuild/cmake
+          cmake --build /tmp/ultsql_cbuild/cmake
+          cp /tmp/ultsql_cbuild/ultsql_ffi_worker /tmp/ultsql_cbuild/cmake/
+          /tmp/ultsql_cbuild/cmake/test_ultsql_c /tmp/ultsql_cbuild/plain_db /tmp/ultsql_cbuild/enc_db
