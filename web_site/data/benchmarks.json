@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-29T18:39:09.619223Z",
+  "generatedAt": "2026-12-29T18:51:09.594096Z",
   "durationSeconds": 52,
   "config": {
     "runtime": "Dart JIT",
@@ -25,7 +25,7 @@
     "disk": "NVMe Micron_2400_MTFDKBA1T0QFM (1 TB)",
     "machine": "ASUSTeK COMPUTER INC. ROG Strix G614JU",
     "powerSource": "AC power",
-    "commit": "fdfd467"
+    "commit": "f6c90cc"
   },
   "results": [
     {
@@ -37,19 +37,19 @@
       "note": "Both checkpointed/committed to NVMe; UltSQL uses PreparedStatement.executeBatchSync, SQLite uses prepared loop inside BEGIN/COMMIT.",
       "engines": {
         "ultsql": {
-          "median": 1617965.893,
-          "min": 641724.957,
-          "max": 1954499.257,
-          "mean": 1487249.703,
-          "stddev": 514567.703,
+          "median": 1230193.879,
+          "min": 127668.267,
+          "max": 1862960.617,
+          "mean": 1126245.761,
+          "stddev": 751258.374,
           "samples": 5
         },
         "sqlite": {
-          "median": 1448477.65,
-          "min": 316531.824,
-          "max": 1506477.855,
-          "mean": 1232396.974,
-          "stddev": 512894.62,
+          "median": 1521838.381,
+          "min": 301504.507,
+          "max": 1649130.908,
+          "mean": 1300096.82,
+          "stddev": 564667.567,
           "samples": 5
         }
       }
@@ -63,19 +63,19 @@
       "note": "Unsorted random integer ages (18..79), flushed to disk.",
       "engines": {
         "ultsql": {
-          "median": 7.843,
-          "min": 7.44,
-          "max": 10.02,
-          "mean": 8.41,
-          "stddev": 1.169,
+          "median": 9.893,
+          "min": 8.711,
+          "max": 14.666,
+          "mean": 10.551,
+          "stddev": 2.366,
           "samples": 5
         },
         "sqlite": {
-          "median": 11.034,
-          "min": 10.342,
-          "max": 11.937,
-          "mean": 11.061,
-          "stddev": 0.602,
+          "median": 10.69,
+          "min": 10.369,
+          "max": 11.301,
+          "mean": 10.722,
+          "stddev": 0.382,
           "samples": 5
         }
       }
@@ -89,19 +89,19 @@
       "note": "UltSQL executes in-process Dart (no FFI boundary); SQLite crosses Dart->C FFI per select.",
       "engines": {
         "ultsql": {
-          "median": 0.773,
-          "min": 0.65,
-          "max": 2.343,
-          "mean": 1.086,
-          "stddev": 0.709,
+          "median": 1.028,
+          "min": 0.756,
+          "max": 2.476,
+          "mean": 1.224,
+          "stddev": 0.713,
           "samples": 5
         },
         "sqlite": {
-          "median": 4.517,
-          "min": 4.256,
-          "max": 4.81,
-          "mean": 4.575,
-          "stddev": 0.235,
+          "median": 4.471,
+          "min": 4.318,
+          "max": 5.115,
+          "mean": 4.562,
+          "stddev": 0.316,
           "samples": 5
         }
       }
@@ -115,19 +115,19 @@
       "note": "Full lex/parse/plan/execute per query — shows pure Dart parser cost vs SQLite C parser.",
       "engines": {
         "ultsql": {
-          "median": 4.658,
-          "min": 3.277,
-          "max": 51.039,
-          "mean": 13.768,
-          "stddev": 20.853,
+          "median": 4.265,
+          "min": 3.252,
+          "max": 54.232,
+          "mean": 13.994,
+          "stddev": 22.504,
           "samples": 5
         },
         "sqlite": {
-          "median": 8.394,
-          "min": 6.526,
-          "max": 11.071,
-          "mean": 8.411,
-          "stddev": 1.739,
+          "median": 7.714,
+          "min": 7.183,
+          "max": 11.126,
+          "mean": 8.368,
+          "stddev": 1.65,
           "samples": 5
         }
       }
@@ -141,19 +141,19 @@
       "note": "Exact COUNT(*) parity verified between UltSQL and SQLite.",
       "engines": {
         "ultsql": {
-          "median": 0.38,
-          "min": 0.369,
-          "max": 2.038,
-          "mean": 0.718,
-          "stddev": 0.738,
+          "median": 0.381,
+          "min": 0.357,
+          "max": 2.186,
+          "mean": 0.748,
+          "stddev": 0.805,
           "samples": 5
         },
         "sqlite": {
-          "median": 1.502,
-          "min": 1.49,
-          "max": 1.539,
-          "mean": 1.509,
-          "stddev": 0.021,
+          "median": 1.543,
+          "min": 1.502,
+          "max": 1.635,
+          "mean": 1.553,
+          "stddev": 0.055,
           "samples": 5
         }
       }
@@ -167,19 +167,19 @@
       "note": "Exact 62 groups verified on every run.",
       "engines": {
         "ultsql": {
-          "median": 1.053,
-          "min": 1.02,
-          "max": 3.27,
-          "mean": 1.489,
-          "stddev": 0.996,
+          "median": 1.001,
+          "min": 0.951,
+          "max": 3.189,
+          "mean": 1.42,
+          "stddev": 0.989,
           "samples": 5
         },
         "sqlite": {
-          "median": 9.254,
-          "min": 9.135,
-          "max": 9.367,
-          "mean": 9.254,
-          "stddev": 0.097,
+          "median": 9.157,
+          "min": 8.935,
+          "max": 9.322,
+          "mean": 9.166,
+          "stddev": 0.149,
           "samples": 5
         }
       }
@@ -193,19 +193,19 @@
       "note": "Prepared single-row UPDATE by PK inside BEGIN/COMMIT + checkpoint.",
       "engines": {
         "ultsql": {
-          "median": 24.877,
-          "min": 22.692,
-          "max": 44.858,
-          "mean": 28.348,
-          "stddev": 9.371,
+          "median": 25.151,
+          "min": 20.721,
+          "max": 43.394,
+          "mean": 28.295,
+          "stddev": 8.785,
           "samples": 5
         },
         "sqlite": {
-          "median": 7.942,
-          "min": 5.256,
-          "max": 8.113,
-          "mean": 7.387,
-          "stddev": 1.206,
+          "median": 8.379,
+          "min": 7.718,
+          "max": 8.86,
+          "mean": 8.248,
+          "stddev": 0.464,
           "samples": 5
         }
       }
@@ -219,19 +219,19 @@
       "note": "Verified remaining row count equals 49,000.",
       "engines": {
         "ultsql": {
-          "median": 21.049,
-          "min": 15.079,
-          "max": 28.288,
-          "mean": 20.987,
-          "stddev": 5.838,
+          "median": 20.946,
+          "min": 15.222,
+          "max": 25.658,
+          "mean": 19.948,
+          "stddev": 4.456,
           "samples": 5
         },
         "sqlite": {
-          "median": 3.833,
-          "min": 3.429,
-          "max": 4.57,
-          "mean": 3.877,
-          "stddev": 0.44,
+          "median": 4.076,
+          "min": 3.736,
+          "max": 5.302,
+          "mean": 4.328,
+          "stddev": 0.6,
           "samples": 5
         }
       }
@@ -244,19 +244,19 @@
       "better": "lower",
       "engines": {
         "ultsql": {
-          "median": 4.295,
-          "min": 3.994,
-          "max": 4.784,
-          "mean": 4.345,
-          "stddev": 0.287,
+          "median": 4.468,
+          "min": 3.856,
+          "max": 8.181,
+          "mean": 5.29,
+          "stddev": 1.74,
           "samples": 5
         },
         "sqlite": {
-          "median": 0.369,
-          "min": 0.347,
-          "max": 0.379,
-          "mean": 0.363,
-          "stddev": 0.013,
+          "median": 0.404,
+          "min": 0.354,
+          "max": 0.555,
+          "mean": 0.423,
+          "stddev": 0.082,
           "samples": 5
         }
       }
@@ -270,19 +270,19 @@
       "note": "Fresh Database/sqlite3 handle open from disk + first full row count.",
       "engines": {
         "ultsql": {
-          "median": 9.371,
-          "min": 4.249,
-          "max": 20.338,
-          "mean": 10.072,
-          "stddev": 6.504,
+          "median": 13.48,
+          "min": 5.073,
+          "max": 36.056,
+          "mean": 14.75,
+          "stddev": 12.588,
           "samples": 5
         },
         "sqlite": {
-          "median": 2.255,
-          "min": 1.987,
-          "max": 3.396,
-          "mean": 2.502,
-          "stddev": 0.599,
+          "median": 2.977,
+          "min": 2.524,
+          "max": 3.563,
+          "mean": 2.974,
+          "stddev": 0.403,
           "samples": 5
         }
       }
@@ -322,19 +322,19 @@
       "note": "UltSQL default (audit=on) vs SQLite WAL + synchronous=NORMAL.",
       "engines": {
         "ultsql": {
-          "median": 45597.556,
-          "min": 25276.781,
-          "max": 52271.183,
-          "mean": 42571.257,
-          "stddev": 10758.488,
+          "median": 57720.058,
+          "min": 22633.652,
+          "max": 65057.576,
+          "mean": 50327.589,
+          "stddev": 17830.558,
           "samples": 5
         },
         "sqlite": {
-          "median": 47472.11,
-          "min": 40610.786,
-          "max": 55881.531,
-          "mean": 48020.32,
-          "stddev": 7044.247,
+          "median": 56028.687,
+          "min": 48197.417,
+          "max": 60013.203,
+          "mean": 54644.141,
+          "stddev": 5640.304,
           "samples": 5
         }
       }
@@ -348,19 +348,19 @@
       "note": "UltSQL explicit BEGIN/COMMIT (walFile.flushSync() per tx, audit=off) vs SQLite WAL + synchronous=FULL.",
       "engines": {
         "ultsql": {
-          "median": 862.4,
-          "min": 840.848,
-          "max": 992.068,
-          "mean": 908.347,
-          "stddev": 73.948,
+          "median": 927.691,
+          "min": 875.385,
+          "max": 1002.677,
+          "mean": 926.953,
+          "stddev": 47.949,
           "samples": 5
         },
         "sqlite": {
-          "median": 1057.435,
-          "min": 983.308,
-          "max": 1091.941,
-          "mean": 1048.534,
-          "stddev": 40.457,
+          "median": 1043.776,
+          "min": 818.367,
+          "max": 1108.881,
+          "mean": 1001.741,
+          "stddev": 123.124,
           "samples": 5
         }
       }
@@ -374,19 +374,19 @@
       "note": "UltSQL audit=on (287.5 KB) vs audit=off (52.9 KB) — SHA-256 chain costs ~240 B/write.",
       "engines": {
         "ultsql": {
-          "median": 21.931,
-          "min": 19.131,
-          "max": 39.562,
-          "mean": 25.155,
-          "stddev": 8.371,
+          "median": 17.325,
+          "min": 15.371,
+          "max": 44.182,
+          "mean": 23.209,
+          "stddev": 12.163,
           "samples": 5
         },
         "ultsql_no_audit": {
-          "median": 11.464,
-          "min": 10.607,
-          "max": 17.426,
-          "mean": 12.843,
-          "stddev": 2.818,
+          "median": 15.329,
+          "min": 10.433,
+          "max": 20.579,
+          "mean": 15.241,
+          "stddev": 4.541,
           "samples": 5
         }
       }
@@ -400,19 +400,19 @@
       "note": "Checkpointed NVMe SSD. UltSQL (audit=off): 42.21 MB; SQLite WAL: 26.20 MB.",
       "engines": {
         "ultsql": {
-          "median": 2385314.098,
-          "min": 2053177.292,
-          "max": 2487327.069,
-          "mean": 2308606.153,
-          "stddev": 227012.31,
+          "median": 2579693.171,
+          "min": 2427484.956,
+          "max": 2584199.686,
+          "mean": 2530459.271,
+          "stddev": 89206.835,
           "samples": 3
         },
         "sqlite": {
-          "median": 1290064.568,
-          "min": 1281098.67,
-          "max": 1297011.814,
-          "mean": 1289391.684,
-          "stddev": 7977.883,
+          "median": 1321325.131,
+          "min": 1238741.389,
+          "max": 1347247.708,
+          "mean": 1302438.076,
+          "stddev": 56665.209,
           "samples": 3
         }
       }
@@ -426,19 +426,19 @@
       "note": "Both return and materialize 10,000 joined rows per query.",
       "engines": {
         "ultsql": {
-          "median": 3.449,
-          "min": 3.369,
-          "max": 5.495,
-          "mean": 3.856,
-          "stddev": 0.918,
+          "median": 3.45,
+          "min": 3.154,
+          "max": 5.468,
+          "mean": 3.772,
+          "stddev": 0.956,
           "samples": 5
         },
         "sqlite": {
-          "median": 3.267,
-          "min": 3.222,
-          "max": 3.807,
-          "mean": 3.387,
-          "stddev": 0.244,
+          "median": 3.302,
+          "min": 3.264,
+          "max": 3.356,
+          "mean": 3.311,
+          "stddev": 0.042,
           "samples": 5
         }
       }
@@ -452,19 +452,19 @@
       "note": "UltSQL encrypted (531.3 KB) vs plaintext (528.9 KB).",
       "engines": {
         "ultsql_encrypted": {
-          "median": 42.44,
-          "min": 39.802,
-          "max": 75.716,
-          "mean": 50.433,
-          "stddev": 15.321,
+          "median": 42.871,
+          "min": 41.351,
+          "max": 77.724,
+          "mean": 49.41,
+          "stddev": 15.86,
           "samples": 5
         },
         "ultsql_plaintext": {
-          "median": 13.744,
-          "min": 12.449,
-          "max": 21.106,
-          "mean": 14.948,
-          "stddev": 3.505,
+          "median": 13.73,
+          "min": 12.115,
+          "max": 17.346,
+          "mean": 14.5,
+          "stddev": 2.367,
           "samples": 5
         }
       }
@@ -477,19 +477,19 @@
       "better": "lower",
       "engines": {
         "ultsql_encrypted": {
-          "median": 0.422,
-          "min": 0.383,
-          "max": 0.666,
-          "mean": 0.46,
-          "stddev": 0.117,
+          "median": 0.421,
+          "min": 0.365,
+          "max": 0.595,
+          "mean": 0.436,
+          "stddev": 0.093,
           "samples": 5
         },
         "ultsql_plaintext": {
-          "median": 0.37,
-          "min": 0.296,
-          "max": 0.639,
-          "mean": 0.437,
-          "stddev": 0.14,
+          "median": 0.348,
+          "min": 0.331,
+          "max": 0.446,
+          "mean": 0.368,
+          "stddev": 0.046,
           "samples": 5
         }
       }
@@ -503,19 +503,19 @@
       "note": "UltSQL db.kv.mset (audit=off) vs SQLite WITHOUT ROWID transaction batch.",
       "engines": {
         "ultsql": {
-          "median": 664540.138,
-          "min": 146481.514,
-          "max": 737463.127,
-          "mean": 539183.648,
-          "stddev": 241678.67,
+          "median": 641148.939,
+          "min": 167512.605,
+          "max": 696039.535,
+          "mean": 540249.896,
+          "stddev": 217448.898,
           "samples": 5
         },
         "sqlite": {
-          "median": 1018226.25,
-          "min": 769349.131,
-          "max": 1134687.394,
-          "mean": 1009957.527,
-          "stddev": 146020.721,
+          "median": 938790.837,
+          "min": 878966.336,
+          "max": 1191043.354,
+          "mean": 1018149.909,
+          "stddev": 139311.96,
           "samples": 5
         }
       }
@@ -529,19 +529,19 @@
       "note": "Brutal unbatched write path reality check (WAL + NORMAL, audit=off).",
       "engines": {
         "ultsql": {
-          "median": 50859.526,
-          "min": 32237.266,
-          "max": 72605.823,
-          "mean": 54310.311,
-          "stddev": 16740.498,
+          "median": 57214.784,
+          "min": 47422.583,
+          "max": 61881.188,
+          "mean": 54794.988,
+          "stddev": 6572.7,
           "samples": 5
         },
         "sqlite": {
-          "median": 50377.834,
-          "min": 45875.768,
-          "max": 51316.262,
-          "mean": 49747.573,
-          "stddev": 2221.533,
+          "median": 51655.561,
+          "min": 40207.471,
+          "max": 54942.036,
+          "mean": 49758.37,
+          "stddev": 5879.211,
           "samples": 5
         }
       }
@@ -555,19 +555,19 @@
       "note": "Caveat: UltSQL serves from an in-process Dart RAM cache; SQLite crosses C FFI to page cache.",
       "engines": {
         "ultsql": {
-          "median": 1667778.519,
-          "min": 1326611.833,
-          "max": 2522704.339,
-          "mean": 1783594.833,
-          "stddev": 488076.447,
+          "median": 2434867.3,
+          "min": 1542020.046,
+          "max": 2836879.433,
+          "mean": 2335022.12,
+          "stddev": 491760.827,
           "samples": 5
         },
         "sqlite": {
-          "median": 328019.419,
-          "min": 76599.591,
-          "max": 333089.068,
-          "mean": 276515.587,
-          "stddev": 112035.192,
+          "median": 314149.284,
+          "min": 71391.856,
+          "max": 337541.349,
+          "mean": 269391.892,
+          "stddev": 111248.34,
           "samples": 5
         }
       }
@@ -581,19 +581,19 @@
       "note": "Both match and return all 5,000 documents (SQLite uses json_extract).",
       "engines": {
         "ultsql": {
-          "median": 4.287,
-          "min": 3.463,
-          "max": 7.13,
-          "mean": 4.597,
-          "stddev": 1.494,
+          "median": 3.524,
+          "min": 3.082,
+          "max": 8.004,
+          "mean": 4.736,
+          "stddev": 2.065,
           "samples": 5
         },
         "sqlite": {
-          "median": 19.156,
-          "min": 18.946,
-          "max": 20.33,
-          "mean": 19.411,
-          "stddev": 0.563,
+          "median": 19.248,
+          "min": 18.438,
+          "max": 20.047,
+          "mean": 19.339,
+          "stddev": 0.641,
           "samples": 5
         }
       }
@@ -607,19 +607,19 @@
       "note": "UltSQL collection.findOne vs SQLite prepared PK SELECT.",
       "engines": {
         "ultsql": {
-          "median": 0.927,
-          "min": 0.758,
-          "max": 1.835,
-          "mean": 1.21,
-          "stddev": 0.501,
+          "median": 0.744,
+          "min": 0.707,
+          "max": 1.576,
+          "mean": 1.032,
+          "stddev": 0.427,
           "samples": 5
         },
         "sqlite": {
-          "median": 5.591,
-          "min": 5.365,
-          "max": 5.926,
-          "mean": 5.632,
-          "stddev": 0.221,
+          "median": 5.607,
+          "min": 5.303,
+          "max": 5.697,
+          "mean": 5.524,
+          "stddev": 0.189,
           "samples": 5
         }
       }
@@ -630,14 +630,14 @@
       "unit": "vectors/s",
       "group": "AI Vector Search (HNSW)",
       "better": "higher",
-      "note": "Pure-Dart HNSW (M=16, efC=200) incl. ULTHNSW1 disk save (17.9 ms, 3.69 MB).",
+      "note": "Pure-Dart HNSW (M=16, efC=64) incl. ULTHNSW1 disk save (15.9 ms, 3.69 MB).",
       "engines": {
         "ultsql": {
-          "median": 6789.253,
-          "min": 6171.75,
-          "max": 7082.755,
-          "mean": 6681.253,
-          "stddev": 465.006,
+          "median": 6730.019,
+          "min": 6465.503,
+          "max": 7020.648,
+          "mean": 6738.723,
+          "stddev": 277.675,
           "samples": 3
         }
       }
@@ -648,22 +648,22 @@
       "unit": "ms/query",
       "group": "AI Vector Search (HNSW)",
       "better": "lower",
-      "note": "Reloaded from ULTHNSW1 binary file (efSearch=50); exact Dart linear scan baseline shown for context.",
+      "note": "Reloaded from ULTHNSW1 binary file (efSearch=48); exact Dart linear scan baseline shown for context.",
       "engines": {
         "ultsql": {
-          "median": 0.138,
-          "min": 0.116,
-          "max": 0.378,
-          "mean": 0.152,
-          "stddev": 0.044,
+          "median": 0.133,
+          "min": 0.117,
+          "max": 0.26,
+          "mean": 0.138,
+          "stddev": 0.023,
           "samples": 50
         },
         "exact_brute_force": {
-          "median": 1.692,
-          "min": 1.427,
-          "max": 3.195,
-          "mean": 1.718,
-          "stddev": 0.26,
+          "median": 1.757,
+          "min": 1.476,
+          "max": 6.622,
+          "mean": 2.045,
+          "stddev": 0.828,
           "samples": 50
         }
       }
@@ -692,14 +692,14 @@
       "unit": "vectors/s",
       "group": "AI Vector Search (HNSW)",
       "better": "higher",
-      "note": "Pure-Dart HNSW (M=16, efC=200) incl. ULTHNSW1 disk save (37.6 ms, 31.74 MB).",
+      "note": "Pure-Dart HNSW (M=16, efC=64) incl. ULTHNSW1 disk save (37.3 ms, 31.74 MB).",
       "engines": {
         "ultsql": {
-          "median": 1093.737,
-          "min": 1083.62,
-          "max": 1104.132,
-          "mean": 1093.829,
-          "stddev": 10.256,
+          "median": 1116.014,
+          "min": 1104.487,
+          "max": 1124.044,
+          "mean": 1114.849,
+          "stddev": 9.83,
           "samples": 3
         }
       }
@@ -710,22 +710,22 @@
       "unit": "ms/query",
       "group": "AI Vector Search (HNSW)",
       "better": "lower",
-      "note": "Reloaded from ULTHNSW1 binary file (efSearch=50); exact Dart linear scan baseline shown for context.",
+      "note": "Reloaded from ULTHNSW1 binary file (efSearch=48); exact Dart linear scan baseline shown for context.",
       "engines": {
         "ultsql": {
-          "median": 0.992,
-          "min": 0.813,
-          "max": 1.298,
-          "mean": 1.012,
-          "stddev": 0.124,
+          "median": 1.064,
+          "min": 0.845,
+          "max": 1.586,
+          "mean": 1.077,
+          "stddev": 0.139,
           "samples": 50
         },
         "exact_brute_force": {
-          "median": 13.819,
-          "min": 12.783,
-          "max": 20.173,
-          "mean": 14.306,
-          "stddev": 1.477,
+          "median": 14.128,
+          "min": 12.921,
+          "max": 20.952,
+          "mean": 14.664,
+          "stddev": 1.706,
           "samples": 50
         }
       }
@@ -757,19 +757,19 @@
       "note": "UltSQL binary ULTFTS1 vs SQLite FTS5.",
       "engines": {
         "ultsql": {
-          "median": 33.95,
-          "min": 28.266,
-          "max": 36.733,
-          "mean": 32.983,
-          "stddev": 4.316,
+          "median": 34.447,
+          "min": 32.205,
+          "max": 36.278,
+          "mean": 34.31,
+          "stddev": 2.04,
           "samples": 3
         },
         "sqlite": {
-          "median": 37.663,
-          "min": 36.876,
-          "max": 37.925,
-          "mean": 37.488,
-          "stddev": 0.546,
+          "median": 37.948,
+          "min": 37.127,
+          "max": 38.409,
+          "mean": 37.828,
+          "stddev": 0.649,
           "samples": 3
         }
       }
@@ -782,19 +782,19 @@
       "better": "lower",
       "engines": {
         "ultsql": {
-          "median": 0.124,
-          "min": 0.085,
-          "max": 0.153,
-          "mean": 0.121,
-          "stddev": 0.034,
+          "median": 0.095,
+          "min": 0.088,
+          "max": 0.16,
+          "mean": 0.114,
+          "stddev": 0.04,
           "samples": 3
         },
         "sqlite": {
           "median": 0.433,
-          "min": 0.415,
-          "max": 0.469,
-          "mean": 0.439,
-          "stddev": 0.028,
+          "min": 0.429,
+          "max": 0.437,
+          "mean": 0.433,
+          "stddev": 0.004,
           "samples": 3
         }
       }
@@ -805,13 +805,13 @@
       "unit": "req/s",
       "group": "Network Servers",
       "better": "higher",
-      "note": "Loopback HTTP/1.1 latency median=0.66 ms, p99=1.62 ms.",
+      "note": "Loopback HTTP/1.1 latency median=0.67 ms, p99=1.41 ms.",
       "engines": {
         "ultsql": {
-          "median": 1273.541,
-          "min": 1273.541,
-          "max": 1273.541,
-          "mean": 1273.541,
+          "median": 1271.672,
+          "min": 1271.672,
+          "max": 1271.672,
+          "mean": 1271.672,
           "stddev": 0.0,
           "samples": 1
         }
@@ -823,13 +823,13 @@
       "unit": "req/s",
       "group": "Network Servers",
       "better": "higher",
-      "note": "Loopback HTTP/1.1 latency median=3.79 ms, p99=8.63 ms.",
+      "note": "Loopback HTTP/1.1 latency median=3.71 ms, p99=8.50 ms.",
       "engines": {
         "ultsql": {
-          "median": 2025.907,
-          "min": 2025.907,
-          "max": 2025.907,
-          "mean": 2025.907,
+          "median": 2055.693,
+          "min": 2055.693,
+          "max": 2055.693,
+          "mean": 2055.693,
           "stddev": 0.0,
           "samples": 1
         }
@@ -841,13 +841,13 @@
       "unit": "q/s",
       "group": "Network Servers",
       "better": "higher",
-      "note": "Loopback PGv3 framed queries; latency median=0.28 ms, p99=0.75 ms.",
+      "note": "Loopback PGv3 framed queries; latency median=0.27 ms, p99=0.61 ms.",
       "engines": {
         "ultsql": {
-          "median": 3197.769,
-          "min": 3197.769,
-          "max": 3197.769,
-          "mean": 3197.769,
+          "median": 3296.392,
+          "min": 3296.392,
+          "max": 3296.392,
+          "mean": 3296.392,
           "stddev": 0.0,
           "samples": 1
         }
@@ -862,11 +862,11 @@
       "note": "Server caches RFC 5802 StoredKey/ServerKey; total time is dominated by client pure-Dart PBKDF2-SHA256 (4096 iters).",
       "engines": {
         "ultsql": {
-          "median": 13.425,
-          "min": 12.265,
-          "max": 22.869,
-          "mean": 14.319,
-          "stddev": 3.051,
+          "median": 12.43,
+          "min": 11.542,
+          "max": 19.434,
+          "mean": 13.121,
+          "stddev": 2.327,
           "samples": 10
         }
       }

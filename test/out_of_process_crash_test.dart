@@ -29,7 +29,7 @@ void main() {
     final process = await Process.start(
       dartExec,
       [scriptPath, dbPath, ackPath],
-      runInShell: true,
+      runInShell: Platform.isWindows,
     );
 
     // Stream worker output to stderr for debugging if needed
@@ -113,7 +113,7 @@ void main() {
       final process = await Process.start(
         dartExec,
         [scriptPath, dbPath, ackPath],
-        runInShell: true,
+        runInShell: Platform.isWindows,
       );
 
       final stopwatch = Stopwatch()..start();
