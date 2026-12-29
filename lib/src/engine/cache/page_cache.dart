@@ -69,6 +69,9 @@ class Pager {
   void setCachedPage(int pageId, Page? page) {
     if (page == null) {
       cachedPages.remove(pageId);
+      if (lastPage?.pageId == pageId) {
+        lastPage = null;
+      }
       if (pageId >= 0 && pageId < pageTable.length) {
         pageTable[pageId] = null;
       }
@@ -747,6 +750,9 @@ class Pager {
 
   void truncateToPagesSync(int pageCount) {
     _virtualPageCount = pageCount;
+    if (lastPage != null && lastPage!.pageId >= pageCount) {
+      lastPage = null;
+    }
     if (_isMemoryMode) {
       _memoryPages.removeWhere((k, _) => k >= pageCount);
       return;
@@ -758,6 +764,9 @@ class Pager {
   }
 
   void updatePageCountAfterBulkBuildSync(int pageCount) {
+    if (lastPage != null && lastPage!.pageId >= pageCount) {
+      lastPage = null;
+    }
     if (_isMemoryMode) {
       _memoryPages.removeWhere((k, _) => k >= pageCount);
       _virtualPageCount = pageCount;
@@ -2156,17 +2165,20 @@ class PageCache {
 
     // Cache miss, read from disk
     final key = PageKey(pager.filePath, pageId);
+    final prevPageCount = getActualPageCountSync(pager.filePath);
     final isNewPage = pageId >= pager.getPageCountSync();
     final page = _allocPage(pageId, zeroData: isNewPage);
     page.key = key;
-    if (isNewPage) {
-      pager.updatePageCountAfterBulkBuildSync(pageId + 1);
-    } else {
+    if (!isNewPage) {
       pager.readPageSync(pageId, page.data);
     }
 
     if (_txState != null) {
+      _txState!.originalPageCounts.putIfAbsent(pager.filePath, () => prevPageCount);
       _logPageOriginalData(key, page);
+    }
+    if (isNewPage) {
+      pager.updatePageCountAfterBulkBuildSync(pageId + 1);
     }
 
     // Evict if cache is full

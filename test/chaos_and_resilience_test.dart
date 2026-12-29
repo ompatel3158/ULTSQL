@@ -61,7 +61,7 @@ void main() {
 
     // Recovering DB should catch checksum mismatch gracefully
     final recoveredDb = Database('test_chaos_corrupt_db');
-    expect(() async => await recoveredDb.init(), returnsNormally);
+    await recoveredDb.init();
     await recoveredDb.close();
 
     if (dbDir.existsSync()) dbDir.deleteSync(recursive: true);

@@ -1302,8 +1302,23 @@ class RowTableFile {
   Pager get pager => _cachedPager ??= cache.getOrCreatePager(filePath);
 
   int? _cachedPageCount;
+  int _observedRollbackGen = -1;
   int get maxPayloadSize => cache.maxPagePayloadSize;
+
+  void _ensureSyncedWithRollback() {
+    final gen = cache.rollbackGeneration;
+    if (_observedRollbackGen != gen) {
+      _observedRollbackGen = gen;
+      // Rollback/savepoint already cleared pinCount on evicted pages and may have
+      // truncated the file, so detach without unpinning a potentially stale object.
+      _activeInsertPage = null;
+      _activeInsertPageId = -1;
+      _cachedPageCount = null;
+    }
+  }
+
   int getPageCount() {
+    _ensureSyncedWithRollback();
     if (_cachedPageCount == null) {
       _cachedPageCount = cache.getActualPageCountSync(filePath);
     }
@@ -1332,6 +1347,7 @@ class RowTableFile {
   }
 
   void insertRawRecordSync(Uint8List recordBytes) {
+    _ensureSyncedWithRollback();
     if (_activeInsertPage != null) {
       cache.logPageBeforeModifySync(filePath, _activeInsertPageId);
       final success = SlottedPageHelper.insertRecordDirect(
@@ -1410,6 +1426,7 @@ class RowTableFile {
   }
 
   BTreePointer insertSync(List<DbValue> row, {int xmin = 0, int rollPtr = 0}) {
+    _ensureSyncedWithRollback();
     final recordLen = RecordSerializer.serializeMvccRowDirect(
       _sharedTempBuffer,
       row,
