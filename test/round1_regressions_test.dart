@@ -383,7 +383,7 @@ void main() {
         final seedExit = await Process.run(
           dartExec,
           [scriptPath, dbPath, readyPath, 'seed'],
-          runInShell: true,
+          runInShell: Platform.isWindows,
         );
         expect(seedExit.exitCode, 0, reason: '${seedExit.stderr}');
         readyFile.deleteSync();
@@ -391,7 +391,7 @@ void main() {
         final proc = await Process.start(
           dartExec,
           [scriptPath, dbPath, readyPath, 'upgrade'],
-          runInShell: true,
+          runInShell: Platform.isWindows,
         );
         proc.stderr.listen((bytes) => stderr.add(bytes));
 
@@ -702,7 +702,6 @@ void main() {
       final dir = makeTemp('ultsql_bt_pin_');
       try {
         final cache = PageCache(maxCapacity: 8, pageSize: 4096, dbDirectory: dir.path, useWal: true);
-        final catalog = Catalog(dir.path);
         final idxPath = '${dir.path}/pin.bt';
         final btree = BTreeIndex(cache: cache, indexPath: idxPath);
         btree.initSync();
