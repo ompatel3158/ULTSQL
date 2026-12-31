@@ -16,7 +16,7 @@
     "logicalCores": 20,
     "physicalCores": 14,
     "dart": "3.12.2",
-    "ultsqlVersion": "1.0.34",
+    "ultsqlVersion": "1.0.35",
     "sqliteVersion": "3.53.3",
     "cpu": "13th Gen Intel(R) Core(TM) i7-13650HX",
     "cpuMaxClockMHz": 2600,

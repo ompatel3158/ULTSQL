@@ -1,5 +1,6 @@
 # Pub ignore file for ULTSQL
 scratch/
+evaluation_audit/
 test_*/
 $dbDir/
 .dart_tool/

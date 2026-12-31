@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.0.35
+
+- **Compact Storage Codecs, Engine Performance, Live PGWire Driver Compatibility, Native C Shared Library & Correctness Hardening**:
+  - **Storage, Indexing & Performance**:
+    - Added compact B+Tree v2 (`int32` keys + packed pointers), compact MVCC row encoding (`compactMagic = 0xFF`), and lossless compact `DbDouble` serial codes `128..131` (`+0.0`, `int16`, `int16/10`, `int16/100`), cutting checkpointed disk usage nearly in half (`50K`: `4.99 MB` → `2.59 MB`, `1M`: `81.57 MB` → `42.21 MB`) and boosting `1M`-row ingest to `2.58M rows/s` (`1.95×` faster than SQLite `3.53.3`).
+    - Added AES-256 T-tables (`109.4 MB/s` pure Dart, NIST FIPS-197 verified), deferred `FtsIndex` saves with O(1) packed-key intersection & flat binary encoding (`20K` build `94.2 s` → `34.5 ms`, faster than FTS5), 250 ms `Catalog` stat throttling, zero-copy `HashJoin` view + radix sort, direct `xmax` patch, and zero-deserialization MVCC `COUNT(*)` with 1 MB contiguous reads (`Pager.readPagesContiguousSync`).
+    - Added O(1) 4 KB tail read in `AuditLogger._ensureLastHashLoaded`, per-table index lookup in `Catalog.getIndexForColumn`, zero-copy `_executeUpdate` view reads, cached index column indices, and in-place encrypted WAL commit buffer.
+    - Converted `HashJoinNode._mixIntHash` and `HnswIndex` bit-vector arena (`Uint32List` / `_popcnt32`) to Web/JS 32-bit-safe code, added `HnswIndex.neighborsAt` / `syncArenaToNodes`, and tuned default `efSearch` (`32` → `48`, lifting uniform-random Recall@10 +10 pts: `5k@128d` `80.2%` → `90.2%`, `10k@768d` `43.2%` → `53.2%`).
+  - **Correctness, Security & Durability Fixes**:
+    - Fixed `AuditLogger.verifyChain()` / `verifyChainWithPassphrase()` across rotated segments (`audit.log.N ... audit.log.1 -> audit.log`) with `startingPrevHash` and `maxRotatedFiles <= 0` guard, plus `security.meta` verification & iteration clamping.
+    - Fixed RLS column projection in `planner.dart` (`schema.policies` / `joinSchema.policies`) and stopped `_tryFastDirectIndexAggregate()` from unwrapping `FilterNode`.
+    - Restricted single-row `btree.searchSync` fast path to unique/primary-key columns (with RLS, `NaN`, MVCC, and query-clause guards) while preserving `"Index scan completed successfully."` for Volcano `IndexScanNode` plans.
+    - Fixed IEEE-754 `NaN` range-scan termination across `BTreeIndex` (`searchRangeSync`, `searchRangePackedSync`, `countRangeSync`) and `_tryFastDirectIndexAggregate`.
+    - Fixed Round 1 `HashJoinNode` `RIGHT`/`FULL OUTER` NULL-key row drops and `DbDouble(1e20)` vs `int64Max` collision, compact→standard `BTreeIndex` upgrade tx/savepoint rollback & pin leaks, stale `BTreeIndex._isCompact`, 3+ leaf duplicate keys, out-of-order `insertSortedBatchSync`, `patchMvccRowDirect` offset views, and `FtsIndex._findSortedPosting` tail insertion.
+    - Fixed silent rollback data loss on empty-table first insert: `PageCache.pinPagerPageSync` records `prevPageCount` before advancing virtual page count, `Pager` clears `lastPage` on eviction/truncation, and `RowTableFile._ensureSyncedWithRollback()` detaches stale `_activeInsertPage` / `_cachedPageCount`.
+  - **Live PostgreSQL Driver Compatibility (`PgWireServer`)**:
+    - Verified live against `psql 17.12`, `node-pg`, `Python pg8000`, `Go pgx v5.14.1`, and `Java pgJDBC 42.7.5` with SCRAM-SHA-256 (`n=*`, RFC 5802 cached keys).
+    - Added `_inferParamOids`, `_inferResultDescription` + `_PgPortal.describedRowDesc`, `ParameterStatus('standard_conforming_strings', 'on')`, PG text `bool` `'t'`/`'f'`, case-insensitive boolean param parsing, `22P02` ordering before `42601`, bare `BEGIN`/`COMMIT`/`ROLLBACK` handling, and `pg_database` / `pg_roles` / `pg_class` (`\dt`, `\d` OID lookup) / `information_schema.columns` compat views.
+  - **Cross-Platform Native C/C++ Shared Library**:
+    - Added `bin/ultsql_ffi_worker.dart` plus portable C11 `bindings/cpp/ultsql.c`, `CMakeLists.txt`, `test_ultsql_c.c`, and `ULTSQL_API` export macros in `bindings/cpp/ultsql.h` producing `ultsql.dll` (Windows), `libultsql.so` (Linux), and `libultsql.dylib` (macOS) over private stdio pipes (zero TCP ports, zero secrets in argv).
+  - **Tests, Benchmarks & CI**:
+    - Added `test/round1_regressions_test.dart` (21 tests), `test/pg_wire_driver_interop_test.dart`, and `test/fault_injection_and_ha_test.dart` (5 tests incl. truncated WAL, encrypted bit-flip fail-closed, `readOnly`, empty-table rollback, and 3-node encrypted/HMAC Raft partition/failover/heal/restart).
+    - Expanded `.github/workflows/test.yml` to 80 functional/regression/crash/HA files on Linux plus cross-OS C shared library builds & tests (`.so`, `.dll`, `.dylib`).
+    - Fixed POSIX `runInShell: Platform.isWindows` in `out_of_process_crash_test.dart` and `round1_regressions_test.dart`, and missing `await` in `chaos_and_resilience_test.dart`.
+    - Published fresh unthrottled `f6c90cc` benchmarks (`2.58M rows/s` 1M ingest, `2.59 MB` 50K disk, `90.2%` / `53.2%` HNSW recall) to `web_site/data/benchmarks.json`.
+    - Added `evaluation_audit/` to `.pubignore`.
+  - **Upgrade Note**: Existing `<= v1.0.34` standard-format databases remain readable and upgrade transparently when rewritten; newly written compact B+Tree v2 / `compactMagic` / serial `128..131` files require `>= v1.0.35`. Back up existing databases before upgrading.
+  - **Cross-Platform Packaging**:
+    - Synchronized `v1.0.35` across Dart/Flutter, CLI/MCP, Python, Node.js (including all 5 `@ultsql/*` platform packages), Rust crate, and website.
+
 ## 1.0.34
 
 - **Production Hardening, Binary Indexes, SCRAM-SHA-256, RBAC & Operations**:
