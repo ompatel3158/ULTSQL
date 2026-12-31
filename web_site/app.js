@@ -844,41 +844,105 @@ SELECT * FROM system_audit ORDER BY id ASC;`
   }
 
   // ==========================================================================
-  // 6. BENCHMARK CHARTS (STRICTLY BKLIT UI MONOCHROME)
+  // 6. BENCHMARK CHARTS (STRICTLY BKLIT UI MONOCHROME) — Synced with benchmarks.json
   // ==========================================================================
+  let activeBenchmarkMetric = 'inserts';
   const benchmarkData = {
     inserts: [
-      { engine: 'ULTSQL (Slotted-Page WAL)', value: 3451847, display: '3.45M rows/s', color: '#ffffff' },
-      { engine: 'SQLite (C-Native WAL)', value: 1709150, display: '1.71M rows/s', color: '#a1a1aa' },
-      { engine: 'Drift (SQLite FFI)', value: 405647, display: '405k rows/s', color: '#71717a' },
-      { engine: 'Hive (Key-Value Box)', value: 65000, display: '65k rows/s', color: '#3f3f46' }
+      { engine: 'ULTSQL (Pure Dart WAL, 1M rows)', value: 2579693, display: '2.58M rows/s', color: '#ffffff' },
+      { engine: 'SQLite 3.53.3 (C/FFI WAL, 1M rows)', value: 1321325, display: '1.32M rows/s', color: '#a1a1aa' }
     ],
     vectors: [
-      { engine: 'ULTSQL (Native HNSW)', value: 8900, display: '8.9k qps (5.0 ms)', color: '#ffffff' },
-      { engine: 'SQLite (sqlite-vec)', value: 5400, display: '5.4k qps (7.4 ms)', color: '#a1a1aa' },
-      { engine: 'ChromaDB (Local)', value: 1280, display: '1.28k qps (7.8 ms)', color: '#71717a' },
-      { engine: 'Hive (No Vector)', value: 0, display: 'N/A', color: '#3f3f46' }
+      { engine: 'ULTSQL HNSW 5K×128d (90.2% R@10)', value: 7519, display: '7.52k qps (0.133 ms)', color: '#ffffff' },
+      { engine: 'ULTSQL HNSW 10K×768d (53.2% R@10)', value: 940, display: '940 qps (1.064 ms)', color: '#d4d4d8' },
+      { engine: 'Exact Brute Force 5K×128d', value: 569, display: '569 qps (1.757 ms)', color: '#a1a1aa' },
+      { engine: 'Exact Brute Force 10K×768d', value: 71, display: '71 qps (14.128 ms)', color: '#52525b' }
     ],
     lookups: [
-      { engine: 'ULTSQL (Prepared PK)', value: 1466275, display: '1.47M ops/s (0.68 µs)', color: '#ffffff' },
-      { engine: 'SQLite (B-Tree PK)', value: 298062, display: '298k ops/s (3.35 µs)', color: '#a1a1aa' },
-      { engine: 'Drift (FFI Bridge)', value: 228310, display: '228k ops/s (4.38 µs)', color: '#71717a' },
-      { engine: 'Hive (Box Get)', value: 195312, display: '195k ops/s (5.12 µs)', color: '#3f3f46' }
+      { engine: 'ULTSQL Prepared (in-process)*', value: 972763, display: '973k ops/s (1.03 µs)', color: '#ffffff' },
+      { engine: 'ULTSQL Ad-Hoc SQL (parsed)', value: 234467, display: '234k ops/s (4.27 µs)', color: '#d4d4d8' },
+      { engine: 'SQLite 3.53.3 Prepared (C/FFI)', value: 223664, display: '224k ops/s (4.47 µs)', color: '#a1a1aa' },
+      { engine: 'SQLite 3.53.3 Ad-Hoc (C/FFI)', value: 129634, display: '130k ops/s (7.71 µs)', color: '#52525b' }
     ],
-    memory: [
-      { engine: 'ULTSQL (BufferPool)', value: 14.2, display: '14.2 MB (Low)', color: '#ffffff' },
-      { engine: 'SQLite (C-Stack)', value: 18.5, display: '18.5 MB', color: '#a1a1aa' },
-      { engine: 'Drift (FFI Bridge)', value: 29.0, display: '29.0 MB', color: '#71717a' },
-      { engine: 'Hive (Heap Box)', value: 40.5, display: '40.5 MB', color: '#3f3f46' }
+    fts: [
+      { engine: 'ULTSQL FTS (ULTFTS1, 20K docs)', value: 10526, display: '10.5k qps (0.095 ms)', color: '#ffffff' },
+      { engine: 'SQLite 3.53.3 FTS5 (C/FFI)', value: 2309, display: '2.31k qps (0.433 ms)', color: '#a1a1aa' }
     ]
   };
+
+  async function hydrateHomepageBenchmarks() {
+    try {
+      const res = await fetch('data/benchmarks.json');
+      if (!res.ok) return;
+      const json = await res.json();
+      if (!json || !Array.isArray(json.results)) return;
+      const byId = new Map(json.results.map(r => [r.id, r]));
+
+      const big = byId.get('big_insert_1m');
+      if (big && big.engines?.ultsql && big.engines?.sqlite) {
+        const u = big.engines.ultsql.median;
+        const s = big.engines.sqlite.median;
+        benchmarkData.inserts = [
+          { engine: 'ULTSQL (Pure Dart WAL, 1M rows)', value: Math.round(u), display: `${(u / 1e6).toFixed(2)}M rows/s`, color: '#ffffff' },
+          { engine: `SQLite ${json.environment?.sqliteVersion || '3.53.3'} (C/FFI WAL, 1M rows)`, value: Math.round(s), display: `${(s / 1e6).toFixed(2)}M rows/s`, color: '#a1a1aa' }
+        ];
+      }
+
+      const v5 = byId.get('vec_hnsw_query_5k_128d');
+      const r5 = byId.get('vec_hnsw_recall_5k_128d');
+      const v10 = byId.get('vec_hnsw_query_10k_768d');
+      const r10 = byId.get('vec_hnsw_recall_10k_768d');
+      if (v5?.engines?.ultsql && v5?.engines?.exact_brute_force && v10?.engines?.ultsql && v10?.engines?.exact_brute_force) {
+        const u5 = v5.engines.ultsql.median, b5 = v5.engines.exact_brute_force.median;
+        const u10 = v10.engines.ultsql.median, b10 = v10.engines.exact_brute_force.median;
+        const rec5 = r5?.engines?.ultsql?.median ?? 90.2;
+        const rec10 = r10?.engines?.ultsql?.median ?? 53.2;
+        benchmarkData.vectors = [
+          { engine: `ULTSQL HNSW 5K×128d (${rec5}% R@10)`, value: Math.round(1000 / u5), display: `${(1000 / u5 / 1000).toFixed(2)}k qps (${u5.toFixed(3)} ms)`, color: '#ffffff' },
+          { engine: `ULTSQL HNSW 10K×768d (${rec10}% R@10)`, value: Math.round(1000 / u10), display: `${Math.round(1000 / u10)} qps (${u10.toFixed(3)} ms)`, color: '#d4d4d8' },
+          { engine: 'Exact Brute Force 5K×128d', value: Math.round(1000 / b5), display: `${Math.round(1000 / b5)} qps (${b5.toFixed(3)} ms)`, color: '#a1a1aa' },
+          { engine: 'Exact Brute Force 10K×768d', value: Math.round(1000 / b10), display: `${Math.round(1000 / b10)} qps (${b10.toFixed(3)} ms)`, color: '#52525b' }
+        ];
+      }
+
+      const lp = byId.get('point_lookup_prepared_50k');
+      const lu = byId.get('point_lookup_unprepared_50k');
+      if (lp?.engines?.ultsql && lp?.engines?.sqlite && lu?.engines?.ultsql && lu?.engines?.sqlite) {
+        const sqVer = json.environment?.sqliteVersion || '3.53.3';
+        const items = [
+          ['ULTSQL Prepared (in-process)*', lp.engines.ultsql.median, '#ffffff'],
+          ['ULTSQL Ad-Hoc SQL (parsed)', lu.engines.ultsql.median, '#d4d4d8'],
+          [`SQLite ${sqVer} Prepared (C/FFI)`, lp.engines.sqlite.median, '#a1a1aa'],
+          [`SQLite ${sqVer} Ad-Hoc (C/FFI)`, lu.engines.sqlite.median, '#52525b']
+        ].sort((a, b) => a[1] - b[1]);
+        benchmarkData.lookups = items.map(([engine, us, color]) => {
+          const ops = Math.round(1e6 / us);
+          return { engine, value: ops, display: `${Math.round(ops / 1000)}k ops/s (${us.toFixed(2)} µs)`, color };
+        });
+      }
+
+      const fts = byId.get('fts_query_20k');
+      if (fts?.engines?.ultsql && fts?.engines?.sqlite) {
+        const u = fts.engines.ultsql.median, s = fts.engines.sqlite.median;
+        benchmarkData.fts = [
+          { engine: 'ULTSQL FTS (ULTFTS1, 20K docs)', value: Math.round(1000 / u), display: `${(1000 / u / 1000).toFixed(1)}k qps (${u.toFixed(3)} ms)`, color: '#ffffff' },
+          { engine: `SQLite ${json.environment?.sqliteVersion || '3.53.3'} FTS5 (C/FFI)`, value: Math.round(1000 / s), display: `${(1000 / s / 1000).toFixed(2)}k qps (${s.toFixed(3)} ms)`, color: '#a1a1aa' }
+        ];
+      }
+
+      renderBenchmarkBars(activeBenchmarkMetric);
+    } catch (_) {
+      // Keep matching fallback medians from benchmarks.json
+    }
+  }
 
   const benchmarkGraphWrapper = document.getElementById('benchmarkGraphWrapper');
   const benchmarkTabs = document.querySelectorAll('.benchmark-tab-btn');
 
   function renderBenchmarkBars(metricKey) {
     if (!benchmarkGraphWrapper) return;
-    const items = benchmarkData[metricKey] || benchmarkData.inserts;
+    activeBenchmarkMetric = metricKey || 'inserts';
+    const items = benchmarkData[activeBenchmarkMetric] || benchmarkData.inserts;
     const isLight = document.documentElement.getAttribute('data-theme') === 'light';
 
     // Calculate maximum value dynamically so all bar lengths strictly match numbers
@@ -945,6 +1009,7 @@ SELECT * FROM system_audit ORDER BY id ASC;`
 
   if (benchmarkGraphWrapper) {
     renderBenchmarkBars('inserts');
+    hydrateHomepageBenchmarks();
   }
 
   // ==========================================================================

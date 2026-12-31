@@ -256,12 +256,16 @@
     <!-- WORKLOAD CATEGORY FILTER BUTTONS -->
     <div class="bench-filter-bar" data-reveal="up">
       <button class="bench-filter-btn active" data-filter="all">All Workloads</button>
-      <a href="#nativeBenchmarkSection" class="bench-filter-btn" style="text-decoration:none; display:inline-flex; align-items:center;">⚡ Native Standalone Binary</a>
+      <a href="#auditedHighlightsSection" class="bench-filter-btn" style="text-decoration:none; display:inline-flex; align-items:center;">Wins &amp; Trade-Offs</a>
       <button class="bench-filter-btn" data-filter="relational">Relational SQL</button>
       <button class="bench-filter-btn" data-filter="big">Large-Scale (1M Rows)</button>
       <button class="bench-filter-btn" data-filter="nosql">NoSQL Documents</button>
       <button class="bench-filter-btn" data-filter="kv">Key-Value Engine</button>
       <button class="bench-filter-btn" data-filter="vector">AI Vector Search (HNSW)</button>
+      <button class="bench-filter-btn" data-filter="fts">Full-Text Search</button>
+      <button class="bench-filter-btn" data-filter="durability">Durability &amp; Storage</button>
+      <button class="bench-filter-btn" data-filter="security">Encryption</button>
+      <button class="bench-filter-btn" data-filter="network">Network Servers</button>
     </div>
 
     <!-- DYNAMIC COMPARISON CARDS CONTAINER -->
@@ -269,19 +273,20 @@
       <!-- Populated dynamically by benchmarks.js -->
     </div>
 
-    <!-- NATIVE STANDALONE BINARY HEAD-TO-HEAD (NO DART VM) -->
-    <section class="doc-section" data-reveal="up" id="nativeBenchmarkSection">
+    <!-- AUDITED MULTI-RUN HIGHLIGHTS & HONEST TRADE-OFFS -->
+    <section class="doc-section" data-reveal="up" id="auditedHighlightsSection">
       <div style="margin-bottom: 1.5rem;">
         <div style="margin-bottom: 0.5rem;">
-          <span class="bench-winner-tag tag-ultsql-win">AOT COMPILED STANDALONE BINARY</span>
+          <span class="bench-winner-tag tag-ultsql-win">V1.0.35 MULTI-RUN AUDIT (COMMIT F6C90CC)</span>
         </div>
         <h2 style="font-size: 1.85rem; font-weight: 800; color: #fff; margin-bottom: 0.4rem;">
-          Native Head-to-Head: UltSQL vs Native C SQLite 3
+          Head-to-Head Summary: Wins &amp; Brutal Trade-Offs vs SQLite 3.53.3
         </h2>
         <p style="color: var(--text-secondary); font-size: 0.95rem; max-width: 860px; line-height: 1.6;">
-          Zero Dart VM, zero JIT, and zero Dart SDK overhead. We benchmarked the standalone native AOT executable
-          (<code>ultsql.exe</code> / <code>ultsql</code>) directly against the native C library <strong>SQLite 3</strong>
-          (<code>sqlite3.dll</code> v3.50.4) on an NVMe SSD using a pure Python 3 harness across 50,000 rows.
+          Measured on the same NVMe rig with <strong>5 fresh runs per standard workload</strong> (3 for 1M-row ingest,
+          10K&times;768d HNSW, and 20K FTS) comparing UltSQL (Pure Dart JIT post-warmup) directly against
+          <strong>SQLite 3.53.3</strong> (C/FFI, <code>journal_mode=WAL, synchronous=NORMAL</code> unless noted).
+          Both engines checkpoint to disk before file-size measurements.
         </p>
       </div>
 
@@ -289,109 +294,145 @@
         <table class="doc-table">
           <thead>
             <tr>
-              <th>Benchmark Workload</th>
+              <th>Workload</th>
               <th>Unit</th>
-              <th style="color: var(--text-primary);">⚡ Native UltSQL (<code>ultsql.exe</code>)</th>
-              <th style="color: var(--text-secondary);">🪶 Native SQLite 3 (<code>sqlite3.dll</code>)</th>
-              <th>Empirical Result</th>
+              <th style="color: var(--text-primary);">ULTSQL (median)</th>
+              <th style="color: var(--text-secondary);">SQLite 3.53.3 (median)</th>
+              <th>Result</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <td style="font-weight:600; color:var(--text-primary);">1. Bulk Ingest (Transaction Batch)</td>
+              <td style="font-weight:600; color:var(--text-primary);">1M-Row Bulk Ingest (50K tx chunks)</td>
               <td><code>rows/s</code></td>
-              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">3,357,282</td>
-              <td style="color:var(--text-secondary); font-family:var(--font-mono);">1,710,922</td>
-              <td style="font-weight:700; color:var(--text-primary);">🏆 1.96x faster</td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">2,579,693</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">1,321,325</td>
+              <td style="font-weight:700; color:var(--text-primary);">ULTSQL 1.95x faster</td>
             </tr>
             <tr>
-              <td style="font-weight:600; color:var(--text-primary);">2. CREATE INDEX on age (B+Tree)</td>
+              <td style="font-weight:600; color:var(--text-primary);">Full-Scan GROUP BY (50K rows)</td>
+              <td><code>ms/query</code></td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">1.001</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">9.157</td>
+              <td style="font-weight:700; color:var(--text-primary);">ULTSQL 9.15x faster</td>
+            </tr>
+            <tr>
+              <td style="font-weight:600; color:var(--text-primary);">NoSQL Document Point Read (2K reads)</td>
+              <td><code>µs/read</code></td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">0.744</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">5.607</td>
+              <td style="font-weight:700; color:var(--text-primary);">ULTSQL 7.54x faster</td>
+            </tr>
+            <tr>
+              <td style="font-weight:600; color:var(--text-primary);">NoSQL Nested JSON Filter (50K docs)</td>
               <td><code>ms</code></td>
-              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">2.739</td>
-              <td style="color:var(--text-secondary); font-family:var(--font-mono);">8.197</td>
-              <td style="font-weight:700; color:var(--text-primary);">🏆 2.99x faster</td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">3.524</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">19.248</td>
+              <td style="font-weight:700; color:var(--text-primary);">ULTSQL 5.46x faster</td>
             </tr>
             <tr>
-              <td style="font-weight:600; color:var(--text-primary);">3. Point Lookup by PK (Prepared)</td>
+              <td style="font-weight:600; color:var(--text-primary);">Full-Text 2-Term Search (20K docs vs FTS5)</td>
+              <td><code>ms/query</code></td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">0.095</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">0.433</td>
+              <td style="font-weight:700; color:var(--text-primary);">ULTSQL 4.56x faster</td>
+            </tr>
+            <tr>
+              <td style="font-weight:600; color:var(--text-primary);">Point Lookup by PK (prepared, 10K)*</td>
               <td><code>µs/query</code></td>
-              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">0.682</td>
-              <td style="color:var(--text-secondary); font-family:var(--font-mono);">3.474</td>
-              <td style="font-weight:700; color:var(--text-primary);">🏆 5.09x faster</td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">1.028</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">4.471</td>
+              <td style="font-weight:700; color:var(--text-primary);">ULTSQL 4.35x faster*</td>
             </tr>
             <tr>
-              <td style="font-weight:600; color:var(--text-primary);">4. Range Aggregate (<code>age 30–40</code>)</td>
+              <td style="font-weight:600; color:var(--text-primary);">Range Aggregate (age 30&ndash;40, 50K rows)</td>
+              <td><code>ms/query</code></td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">0.381</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">1.543</td>
+              <td style="font-weight:700; color:var(--text-primary);">ULTSQL 4.05x faster</td>
+            </tr>
+            <tr>
+              <td style="font-weight:600; color:var(--text-primary);">Full-Text Build + Save (20K docs vs FTS5)</td>
               <td><code>ms</code></td>
-              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">0.222</td>
-              <td style="color:var(--text-secondary); font-family:var(--font-mono);">1.475</td>
-              <td style="font-weight:700; color:var(--text-primary);">🏆 6.64x faster</td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">34.447</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">37.948</td>
+              <td style="font-weight:700; color:var(--text-primary);">ULTSQL 1.10x faster</td>
             </tr>
             <tr>
-              <td style="font-weight:600; color:var(--text-primary);">5. Full-scan GROUP BY Aggregate</td>
+              <td style="font-weight:600; color:var(--text-primary);">CREATE INDEX idx_age (50K random rows)</td>
               <td><code>ms</code></td>
-              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">0.692</td>
-              <td style="color:var(--text-secondary); font-family:var(--font-mono);">8.951</td>
-              <td style="font-weight:700; color:var(--text-primary);">🏆 12.93x faster</td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">9.893</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">10.690</td>
+              <td style="font-weight:700; color:var(--text-primary);">ULTSQL 1.08x faster</td>
             </tr>
             <tr>
-              <td style="font-weight:600; color:var(--text-primary);">6. Indexed In-Place UPDATE</td>
-              <td><code>ms</code></td>
-              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">0.108</td>
-              <td style="color:var(--text-secondary); font-family:var(--font-mono);">3.203</td>
-              <td style="font-weight:700; color:var(--text-primary);">🏆 29.66x faster</td>
-            </tr>
-            <tr>
-              <td style="font-weight:600; color:var(--text-primary);">7. Indexed DELETE</td>
-              <td><code>ms</code></td>
-              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">0.028</td>
-              <td style="color:var(--text-secondary); font-family:var(--font-mono);">19.992</td>
-              <td style="font-weight:700; color:var(--text-primary);">🏆 714.00x faster</td>
-            </tr>
-            <tr>
-              <td style="font-weight:600; color:var(--text-primary);">8a. Auto-Commit (<code>synchronous = NORMAL</code>)</td>
+              <td style="font-weight:600; color:var(--text-primary);">Single-Row Durable Commit (explicit flush/FULL)</td>
               <td><code>tx/s</code></td>
-              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">519,481</td>
-              <td style="color:var(--text-secondary); font-family:var(--font-mono);">94,437</td>
-              <td style="font-weight:700; color:var(--text-primary);">🏆 5.50x faster</td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">928</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">1,044</td>
+              <td style="color:var(--text-secondary);">SQLite 1.13x faster</td>
             </tr>
             <tr>
-              <td style="font-weight:600; color:var(--text-primary);">8b. Relaxed Durability (<code>synchronous = OFF</code>)</td>
+              <td style="font-weight:600; color:var(--text-primary);">Bulk Ingest (50K rows, 1K batches)</td>
               <td><code>rows/s</code></td>
-              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">4,545,455</td>
-              <td style="color:var(--text-secondary); font-family:var(--font-mono);">657,895</td>
-              <td style="font-weight:700; color:var(--text-primary);">🏆 6.91x faster</td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">1,230,194</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">1,521,838</td>
+              <td style="color:var(--text-secondary);">SQLite 1.24x faster</td>
             </tr>
             <tr>
-              <td style="font-weight:600; color:var(--text-primary);">9. DROP TABLE Catalog Cleanup</td>
+              <td style="font-weight:600; color:var(--text-primary);">Disk Size (50K rows + idx_age, checkpointed)</td>
+              <td><code>KB</code></td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">2,649</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">1,916</td>
+              <td style="color:var(--text-secondary);">SQLite 1.38x smaller</td>
+            </tr>
+            <tr>
+              <td style="font-weight:600; color:var(--text-primary);">Indexed UPDATE (1K rows in tx)</td>
               <td><code>ms</code></td>
-              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">0.004</td>
-              <td style="color:var(--text-secondary); font-family:var(--font-mono);">0.916</td>
-              <td style="font-weight:700; color:var(--text-primary);">🏆 229.05x faster</td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">25.151</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">8.379</td>
+              <td style="color:var(--text-secondary);">SQLite 3.00x faster</td>
+            </tr>
+            <tr>
+              <td style="font-weight:600; color:var(--text-primary);">Indexed DELETE (1K rows in tx)</td>
+              <td><code>ms</code></td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">20.946</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">4.076</td>
+              <td style="color:var(--text-secondary);">SQLite 5.14x faster</td>
+            </tr>
+            <tr>
+              <td style="font-weight:600; color:var(--text-primary);">Cold Reopen + First COUNT(*) (50K rows)</td>
+              <td><code>ms</code></td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">13.480</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">2.977</td>
+              <td style="color:var(--text-secondary);">SQLite 4.53x faster</td>
+            </tr>
+            <tr>
+              <td style="font-weight:600; color:var(--text-primary);">DROP TABLE (50K rows)</td>
+              <td><code>ms</code></td>
+              <td style="color:var(--text-primary); font-weight:700; font-family:var(--font-mono);">4.468</td>
+              <td style="color:var(--text-secondary); font-family:var(--font-mono);">0.404</td>
+              <td style="color:var(--text-secondary);">SQLite 11.06x faster</td>
             </tr>
           </tbody>
         </table>
       </div>
 
-      <!-- Durability & Correctness Explanation Card -->
+      <!-- Caveats & Crash Safety Explanation Card -->
       <div class="doc-callout" style="margin-bottom: 2rem; border-left: 3px solid var(--text-primary); padding: 1.25rem; background: var(--bg-surface-elevated); border-radius: var(--radius-xs);">
-        <h4 style="margin: 0 0 0.5rem 0; font-size: 1rem; color: var(--text-primary);">Durability Semantics & Crash Safety Verification</h4>
+        <h4 style="margin: 0 0 0.5rem 0; font-size: 1rem; color: var(--text-primary);">Methodology, Recall &amp; Durability Caveats</h4>
         <p style="margin: 0 0 0.5rem 0; font-size: 0.88rem; color: var(--text-secondary); line-height: 1.55;">
-          <strong>Durability Distinctions:</strong> Comparing buffered group-commit writes against SQLite's default per-commit <code>fsync()</code> (which yields ~1,064 tx/s due to NVMe disk sync latency) is not apples-to-apples. Under matching WAL durability (<code>PRAGMA synchronous = NORMAL</code>), SQLite reaches <strong>94,437 tx/s</strong>, while UltSQL achieves <strong>519,481 tx/s</strong>. When disk synchronization is relaxed entirely (<code>synchronous = OFF</code>), SQLite achieves <strong>657,895 rows/s</strong> on disk and <strong>1.32M rows/s</strong> in memory, while UltSQL's batch group-commit reaches <strong>4.55M rows/s</strong>.
+          <strong>*In-Process vs C FFI:</strong> Prepared PK lookups and hot KV GETs run in-process in Dart RAM cache without crossing a Dart&rarr;C FFI boundary (SQLite crosses FFI per call). Under true per-commit disk sync (<code>walFile.flushSync()</code> vs SQLite <code>synchronous=FULL</code>), throughput is bounded by NVMe fsync latency (~928 vs ~1,044 tx/s).
+        </p>
+        <p style="margin: 0 0 0.5rem 0; font-size: 0.88rem; color: var(--text-secondary); line-height: 1.55;">
+          <strong>HNSW Recall@10 (Uniform Random Unit Vectors, <code>M=16, efC=64, efSearch=48</code>):</strong> <strong>90.2%</strong> on 5K&times;128d (0.133 ms vs 1.757 ms brute force) and <strong>53.2%</strong> on 10K&times;768d (1.064 ms vs 14.128 ms brute force). Raise <code>efSearch</code> when higher recall matters on high-dimensional uniform vectors.
+        </p>
+        <p style="margin: 0 0 0.5rem 0; font-size: 0.88rem; color: var(--text-secondary); line-height: 1.55;">
+          <strong>Disk Footprint &amp; Audit Log:</strong> Checkpointed 50K rows + index use 2.59 MB vs SQLite 1.87 MB (1M rows: 42.21 MB vs 26.20 MB). Enabling <code>audit.log</code> SHA-256/HMAC chaining adds ~240 B/write.
         </p>
         <p style="margin: 0; font-size: 0.88rem; color: var(--text-secondary); line-height: 1.55;">
-          <strong>Out-of-Process Crash Safety Proof:</strong> UltSQL is rigorously verified with an out-of-process crash harness (<code>test/out_of_process_crash_test.dart</code>) executing <code>kill -9</code> / <code>taskkill /F</code> abruptly mid-batch. In both single-crash and multi-cycle recovery tests, 100% of acknowledged committed transactions survive, the Write-Ahead Log replays cleanly, and relational SQL correctness is verified against standardized SQL logic conformance suites.
+          <strong>Crash Safety:</strong> Out-of-process <code>kill -9</code> / <code>taskkill /F</code> recovery tests (<code>test/out_of_process_crash_test.dart</code>) and fault-injection / rollback tests run in CI across Linux, Windows, and macOS.
         </p>
-      </div>
-
-      <!-- Zero-Dart Reproduce Command -->
-      <div class="code-card" style="margin-bottom: 2.5rem;">
-        <div class="code-header">
-          <span class="code-tab-btn active">Reproduce Native Comparison (Python 3, No Dart Needed)</span>
-          <button class="code-copy-btn">Copy</button>
-        </div>
-        <pre class="code-block"><code># Clone and run the native benchmark script (requires only Python 3 + bundled sqlite3)
-git clone https://github.com/ompatel3158/ULTSQL.git
-cd ULTSQL
-python tool/benchmarks/benchmark_native_sqlite_vs_ultsql.py</code></pre>
       </div>
     </section>
 
@@ -402,8 +443,7 @@ python tool/benchmarks/benchmark_native_sqlite_vs_ultsql.py</code></pre>
         <div>
           <h2 style="font-size: 1.75rem; font-weight: 700; color: #fff; margin-bottom: 0.25rem;">Comprehensive Workload
             Audit Table</h2>
-          <p style="color: var(--text-secondary); font-size: 0.92rem;">Empirical statistical medians across 3 timed runs
-            per workload.</p>
+          <p style="color: var(--text-secondary); font-size: 0.92rem;">Empirical medians across 5 fresh runs (3 for heavy workloads) from <code>web_site/data/benchmarks.json</code>.</p>
         </div>
         <button id="downloadJsonBtn" class="btn btn-glass" style="font-size: 0.84rem; padding: 0.45rem 1rem;">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -579,8 +619,8 @@ dart run tool/benchmarks/run_all.dart --rows 50000 --runs 3 --big 200000
   </footer>
 
   <script src="motion.js" defer></script>
-  <script src="benchmarks.js" defer></script>
-  <script src="app.js?v=2.1.1" defer></script>
+  <script src="benchmarks.js?v=1.0.35" defer></script>
+  <script src="app.js?v=2.2.0" defer></script>
 </body>
 
 </html>

@@ -1095,21 +1095,21 @@ void main() async {
               <span class="code-tab-btn active">Connect with psql CLI</span>
               <button class="code-copy-btn">Copy</button>
             </div>
-            <pre class="code-block"><code># Connect using standard PostgreSQL CLI
+            <pre class="code-block"><code># Connect using standard PostgreSQL CLI (verified against psql 17.12, node-pg, pg8000, pgx v5, pgJDBC 42.7.5)
 psql -h localhost -p 5432 -U postgres -d ultsql
 
 # Output:
-# Welcome to psql 16.2.
+# Welcome to psql 17.12.
 # Connected to: ULTSQL Engine v1.0.35 (Pure Dart)
 # ultsql=> SELECT 1 + 1;</code></pre>
           </div>
 
-          <h3 class="doc-section-h3">Distributed Raft Consensus & Delta-CRDT Replication</h3>
+          <h3 class="doc-section-h3">Distributed Raft Consensus &amp; Delta-CRDT Replication</h3>
           <p class="doc-p">
-            ULTSQL includes production-grade clustering and synchronization:
+            ULTSQL includes clustering and synchronization primitives:
           </p>
           <ul class="doc-list">
-            <li><strong>Raft Consensus Engine:</strong> Multi-node clustering with leader election, randomized election timers (150–300ms), term leases, heartbeat loops, and Quorum Log Replication with state machine callbacks.</li>
+            <li><strong>Raft Consensus Engine:</strong> Leader election, randomized election timers (150&ndash;300ms), term leases, heartbeat loops, and quorum log replication. Verified with encrypted/HMAC partition and failover tests over an in-memory transport (supply your own TCP/mTLS transport for multi-host deployment).</li>
             <li><strong>Delta-CRDT with Hybrid Logical Clocks (HLC):</strong> Offline peer-to-peer state merging with causal ordering and tombstone deletion propagation.</li>
           </ul>
 
@@ -1230,6 +1230,7 @@ db.users.insertOne({"name": "Diana", "role": "admin"})</code></pre>
               <div class="code-tabs">
                 <button class="code-tab-btn active" data-lang="node">Node.js / TS</button>
                 <button class="code-tab-btn" data-lang="python">Python</button>
+                <button class="code-tab-btn" data-lang="c">C / C++</button>
                 <button class="code-tab-btn" data-lang="go">Go</button>
                 <button class="code-tab-btn" data-lang="rust">Rust</button>
               </div>
@@ -1268,6 +1269,25 @@ db.close()
 
 # Mode 2: Client Mode (connecting to existing server)
 remote = UltSQLClient("http://127.0.0.1:8080")</code></pre>
+            <pre class="code-block" data-lang="c" style="display: none;"><code>#include "ultsql.h"
+#include &lt;stdio.h&gt;
+
+// Build shared library (.dll / .so / .dylib) backed by AOT ultsql_ffi_worker:
+//   dart compile exe bin/ultsql_ffi_worker.dart -o bindings/cpp/build/ultsql_ffi_worker
+//   cmake -S bindings/cpp -B bindings/cpp/build &amp;&amp; cmake --build bindings/cpp/build
+int main(void) {
+  ultsql_db_t db = ultsql_open_c("./app.ultsql", NULL);
+  if (!db) return 1;
+  ultsql_res_t res = ultsql_exec_c(db, "SELECT 1 + 1;");
+  while (ultsql_step_c(res)) {
+    char* text = ultsql_column_text_c(res, 0);
+    printf("%s\n", text);
+    ultsql_free_string_c(text);
+  }
+  ultsql_finalize_c(res);
+  ultsql_close_c(db);
+  return 0;
+}</code></pre>
             <pre class="code-block" data-lang="go" style="display: none;"><code>package main
 
 import (
@@ -1314,7 +1334,7 @@ async fn main() -> Result&lt;(), Error&gt; {
           <h2 class="doc-section-h2">19. Engine Configuration & Pragmas <a href="#configuration"
               class="anchor-link">#</a></h2>
           <p class="doc-p">
-            Fine-tune runtime engine parameters via SQL pragmas or Dart constructors:
+            Fine-tune runtime engine parameters via SQL pragmas or Dart constructors. <strong>v1.0.35 Storage Note:</strong> compact B+Tree, MVCC, and double codecs are backward-compatible with existing <code>&lt;= v1.0.34</code> databases; run a fresh migration/backup before upgrading production files.
           </p>
           <div class="doc-table-wrapper">
             <table class="doc-table">

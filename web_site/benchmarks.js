@@ -64,6 +64,26 @@
     return v.toFixed(1);
   }
 
+  function getEnginePair(item) {
+    const e = item.engines || {};
+    if (e.ultsql !== undefined) {
+      if (e.sqlite !== undefined) {
+        return { primaryLabel: 'ULTSQL (Pure Dart)', primary: e.ultsql.median, secondaryLabel: 'SQLite 3.53.3 (C/FFI)', secondary: e.sqlite.median };
+      }
+      if (e.exact_brute_force !== undefined) {
+        return { primaryLabel: 'ULTSQL (HNSW)', primary: e.ultsql.median, secondaryLabel: 'Exact Brute Force (Dart)', secondary: e.exact_brute_force.median };
+      }
+      if (e.ultsql_no_audit !== undefined) {
+        return { primaryLabel: 'ULTSQL (audit=on)', primary: e.ultsql.median, secondaryLabel: 'ULTSQL (audit=off)', secondary: e.ultsql_no_audit.median };
+      }
+      return { primaryLabel: 'ULTSQL', primary: e.ultsql.median, secondaryLabel: null, secondary: null };
+    }
+    if (e.ultsql_encrypted !== undefined && e.ultsql_plaintext !== undefined) {
+      return { primaryLabel: 'ULTSQL Encrypted (AES-256)', primary: e.ultsql_encrypted.median, secondaryLabel: 'ULTSQL Plaintext', secondary: e.ultsql_plaintext.median };
+    }
+    return { primaryLabel: 'ULTSQL', primary: null, secondaryLabel: null, secondary: null };
+  }
+
   function renderCards(results, filterCategory) {
     const grid = document.getElementById('benchCardsGrid');
     if (!grid || !Array.isArray(results)) return;
@@ -76,6 +96,10 @@
       else if (item.group.includes('NoSQL')) cat = 'nosql';
       else if (item.group.includes('Key-Value')) cat = 'kv';
       else if (item.group.includes('Vector')) cat = 'vector';
+      else if (item.group.includes('Full-Text')) cat = 'fts';
+      else if (item.group.includes('Durability') || item.group.includes('Storage')) cat = 'durability';
+      else if (item.group.includes('Security')) cat = 'security';
+      else if (item.group.includes('Network')) cat = 'network';
 
       if (filterCategory !== 'all' && cat !== filterCategory) return;
 
@@ -83,8 +107,9 @@
       card.className = 'bench-card metric-card';
       card.setAttribute('data-glow', '');
 
-      const ult = item.engines && item.engines.ultsql ? item.engines.ultsql.median : null;
-      const sq = item.engines && item.engines.sqlite ? item.engines.sqlite.median : null;
+      const pair = getEnginePair(item);
+      const ult = pair.primary;
+      const sq = pair.secondary;
 
       let winnerTag = '';
       let ultFillPct = 0;
@@ -98,27 +123,28 @@
         ultFillPct = maxVal > 0 ? Math.max(Math.round((ult / maxVal) * 100), 4) : 0;
         sqFillPct = maxVal > 0 ? Math.max(Math.round((sq / maxVal) * 100), 4) : 0;
 
-        if (higherBetter) {
-          if (ult >= sq) {
-            const ratio = (ult / sq).toFixed(2);
-            winnerTag = `<span class="bench-winner-tag tag-ultsql-win">🏆 ULTSQL ${ratio}x FASTER</span>`;
+        if (pair.secondaryLabel && pair.secondaryLabel.startsWith('SQLite')) {
+          if (higherBetter) {
+            if (ult >= sq) {
+              winnerTag = `<span class="bench-winner-tag tag-ultsql-win">ULTSQL ${(ult / sq).toFixed(2)}x FASTER</span>`;
+            } else {
+              winnerTag = `<span class="bench-winner-tag tag-sqlite-win">SQLite ${(sq / ult).toFixed(2)}x FASTER</span>`;
+            }
+          } else if (ult <= sq) {
+            winnerTag = `<span class="bench-winner-tag tag-ultsql-win">ULTSQL ${(sq / ult).toFixed(2)}x FASTER</span>`;
           } else {
-            const delta = (((sq - ult) / sq) * 100).toFixed(1);
-            winnerTag = `<span class="bench-winner-tag tag-sqlite-win">SQLite +${delta}%</span>`;
+            winnerTag = `<span class="bench-winner-tag tag-sqlite-win">SQLite ${(ult / sq).toFixed(2)}x FASTER</span>`;
           }
+        } else if (pair.secondaryLabel && pair.secondaryLabel.startsWith('Exact')) {
+          winnerTag = `<span class="bench-winner-tag tag-ultsql-win">HNSW ${(sq / ult).toFixed(1)}x VS BRUTE</span>`;
+        } else if (pair.primaryLabel.includes('Encrypted')) {
+          winnerTag = `<span class="bench-winner-tag tag-standalone">${(ult / sq).toFixed(2)}x CRYPTO COST</span>`;
         } else {
-          // Lower is better (latency in ms or µs: shorter bar is faster / winner)
-          if (ult <= sq) {
-            const ratio = (sq / ult).toFixed(2);
-            winnerTag = `<span class="bench-winner-tag tag-ultsql-win">🏆 ULTSQL ${ratio}x LOWER LATENCY</span>`;
-          } else {
-            const delta = (((ult - sq) / sq) * 100).toFixed(0);
-            winnerTag = `<span class="bench-winner-tag tag-sqlite-win">SQLite +${delta}%</span>`;
-          }
+          winnerTag = `<span class="bench-winner-tag tag-standalone">${(ult / sq).toFixed(2)}x RATIO</span>`;
         }
       } else if (ult !== null) {
         ultFillPct = 100;
-        winnerTag = `<span class="bench-winner-tag tag-standalone">AI Native Feature</span>`;
+        winnerTag = `<span class="bench-winner-tag tag-standalone">Measured Baseline</span>`;
       }
 
       card.innerHTML = `
@@ -133,7 +159,7 @@
         <div class="bench-bars-container">
           <div class="bench-bar-row">
             <div class="bench-bar-meta">
-              <span class="bench-engine-label" style="color:var(--text-primary);">⚡ ULTSQL (Pure Dart)</span>
+              <span class="bench-engine-label" style="color:var(--text-primary);">${pair.primaryLabel}</span>
               <span class="bench-engine-val" style="color:var(--text-primary);">${ult !== null ? formatVal(ult) + ' ' + item.unit : 'N/A'}</span>
             </div>
             <div class="bench-bar-track">
@@ -144,7 +170,7 @@
           ${sq !== null ? `
           <div class="bench-bar-row">
             <div class="bench-bar-meta">
-              <span class="bench-engine-label" style="color:var(--text-secondary);">SQLite (Native C/FFI)</span>
+              <span class="bench-engine-label" style="color:var(--text-secondary);">${pair.secondaryLabel}</span>
               <span class="bench-engine-val" style="color:var(--text-secondary);">${formatVal(sq)} ${item.unit}</span>
             </div>
             <div class="bench-bar-track">
@@ -196,18 +222,25 @@
 
     results.forEach((item) => {
       const tr = document.createElement('tr');
-      const ult = item.engines && item.engines.ultsql ? item.engines.ultsql.median : null;
-      const sq = item.engines && item.engines.sqlite ? item.engines.sqlite.median : null;
+      const pair = getEnginePair(item);
+      const ult = pair.primary;
+      const sq = pair.secondary;
 
       let winner = '-';
       if (ult !== null && sq !== null) {
-        if (item.better === 'higher') {
-          winner = ult >= sq ? '🏆 ULTSQL' : 'SQLite';
+        if (pair.secondaryLabel && pair.secondaryLabel.startsWith('SQLite')) {
+          if (item.better === 'higher') {
+            winner = ult >= sq ? `ULTSQL (${(ult / sq).toFixed(2)}x)` : `SQLite (${(sq / ult).toFixed(2)}x)`;
+          } else {
+            winner = ult <= sq ? `ULTSQL (${(sq / ult).toFixed(2)}x)` : `SQLite (${(ult / sq).toFixed(2)}x)`;
+          }
+        } else if (pair.secondaryLabel && pair.secondaryLabel.startsWith('Exact')) {
+          winner = `HNSW (${(sq / ult).toFixed(1)}x vs brute)`;
         } else {
-          winner = ult <= sq ? '🏆 ULTSQL' : 'SQLite';
+          winner = `${pair.primaryLabel} vs ${pair.secondaryLabel}`;
         }
       } else if (ult !== null) {
-        winner = 'ULTSQL Only';
+        winner = 'ULTSQL Baseline';
       }
 
       tr.innerHTML = `
@@ -222,7 +255,7 @@
   }
 
   function initFilterTabs() {
-    const btns = document.querySelectorAll('.bench-filter-btn');
+    const btns = document.querySelectorAll('button.bench-filter-btn');
     btns.forEach((btn) => {
       btn.addEventListener('click', () => {
         btns.forEach((b) => b.classList.remove('active'));

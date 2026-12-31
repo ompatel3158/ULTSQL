@@ -411,8 +411,7 @@ FROM docs ORDER BY d ASC LIMIT 5;</code></pre>
         </div>
         <h3 class="feature-card-title">PostgreSQL Wire Protocol Server</h3>
         <p class="feature-card-desc">
-          Drop-in network database daemon implementing PostgreSQL v3.0 wire protocol on port 5432. Connect via `psql`,
-          Python, Go, Node, or DBeaver.
+          Network daemon implementing PostgreSQL v3.0 wire protocol on port 5432 with cached SCRAM-SHA-256 auth and SQLSTATE error codes. Verified live in v1.0.35 against <code>psql 17.12</code>, <code>node-pg</code>, Python <code>pg8000</code>, Go <code>pgx v5</code>, and Java <code>pgJDBC 42.7.5</code>.
         </p>
         <pre class="feature-code-box"><code>final server = PgWireServer(db, port: 5432);
 await server.start();
@@ -555,8 +554,7 @@ await p2pNode.applyDelta(delta); // Deterministic causal merging</code></pre>
         </div>
         <h3 class="feature-card-title">Distributed Raft Consensus Engine</h3>
         <p class="feature-card-desc">
-          Production multi-node Raft consensus cluster featuring randomized election timers (150-300ms), term leases,
-          heartbeat loops, and Quorum Log Replication with state machine callbacks.
+          Raft consensus state machine with randomized election timers (150&ndash;300ms), term leases, heartbeat loops, and quorum log replication. Verified with encrypted/HMAC partition and failover tests over an in-memory transport (plug in your own TCP/mTLS transport for multi-host clusters).
         </p>
         <pre class="feature-code-box"><code>final cluster = RaftCluster('node-1', peerNodes: ['node-2', 'node-3']);
 await cluster.start(); // Quorum consensus replicated state</code></pre>
@@ -623,12 +621,12 @@ await db.init(); // Acquires shared lock without blocking other readers</code></
           </div>
           <span class="feature-status-badge status-stable">Stable</span>
         </div>
-        <h3 class="feature-card-title">Opt-in Client SDKs & 'ultsql dev'</h3>
+        <h3 class="feature-card-title">C11 Shared Library, SDKs &amp; 'ultsql dev'</h3>
         <p class="feature-card-desc">
-          Python and Node.js SDKs with opt-in `auto_start`, strict loopback binding (`127.0.0.1`), dynamic port allocation,
-          transparent process reuse, and `ultsql dev` for live local development.
+          Cross-platform C11 shared library (<code>ultsql.dll</code> / <code>libultsql.so</code> / <code>libultsql.dylib</code>) exporting all 12 <code>ultsql.h</code> ABI symbols over private stdio pipes to the AOT worker, plus Python/Node.js SDKs with opt-in <code>auto_start</code> on <code>127.0.0.1</code> and <code>ultsql dev</code>.
         </p>
-        <pre class="feature-code-box"><code># Python: db = ultsql.open("./app.ultsql", auto_start=True)
+        <pre class="feature-code-box"><code># C/C++: cmake -S bindings/cpp -B bindings/cpp/build &amp;&amp; cmake --build bindings/cpp/build
+# Python: db = ultsql.open("./app.ultsql", auto_start=True)
 # CLI:    ultsql dev --db ./app.ultsql (live logs on 127.0.0.1:8080)</code></pre>
         <div class="feature-card-footer">
           <a href="/docs#language-bindings" class="feature-docs-link">SDK & dev workflow docs &rarr;</a>
@@ -934,7 +932,7 @@ await db.init(); // Acquires shared lock without blocking other readers</code></
 
   <script src="motion.js" defer></script>
   <script src="features.js" defer></script>
-  <script src="app.js?v=2.1.1" defer></script>
+  <script src="app.js?v=2.2.0" defer></script>
 </body>
 
 </html>

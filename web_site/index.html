@@ -58,6 +58,7 @@
         "sameAs": [
           "https://github.com/ompatel3158/ULTSQL",
           "https://pub.dev/packages/ultsql",
+          "https://pypi.org/project/ultsql/",
           "https://www.npmjs.com/package/ultsql"
         ]
       },
@@ -273,8 +274,8 @@
 
             <div class="hero-specs-row hero-stagger">
               <div class="spec-item">
-                <span class="spec-value" data-count="142000" data-count-suffix="+">142,000+</span>
-                <span class="spec-label">Ops / Sec</span>
+                <span class="spec-value">2.58M</span>
+                <span class="spec-label">1M Rows / Sec</span>
               </div>
               <div class="spec-item">
                 <span class="spec-value">0</span>
@@ -729,8 +730,7 @@ ORDER BY total_spent DESC;</textarea>
         <div class="section-header">
           <div class="section-pill-tag">Bklit UI Data Visualization</div>
           <h2 class="section-title">Engine Throughput & Latency</h2>
-          <p class="section-desc">Audited performance under automated workloads against native C SQLite, Dart Drift FFI,
-            and Hive.</p>
+          <p class="section-desc">Live medians loaded from <code>benchmarks.json</code> (5 runs standard / 3 heavy, commit <code>f6c90cc</code>) against native C SQLite 3.53.3.</p>
         </div>
 
         <div class="benchmarks-card">
@@ -742,10 +742,10 @@ ORDER BY total_spent DESC;</textarea>
             </div>
 
             <div class="benchmark-tabs">
-              <button class="benchmark-tab-btn active" data-metric="inserts">Bulk Inserts</button>
+              <button class="benchmark-tab-btn active" data-metric="inserts">1M Ingest</button>
               <button class="benchmark-tab-btn" data-metric="vectors">Vector HNSW</button>
               <button class="benchmark-tab-btn" data-metric="lookups">Point Lookups</button>
-              <button class="benchmark-tab-btn" data-metric="memory">Memory Footprint</button>
+              <button class="benchmark-tab-btn" data-metric="fts">FTS Query (20K)</button>
             </div>
           </div>
 
@@ -802,8 +802,7 @@ ORDER BY total_spent DESC;</textarea>
           <div class="feature-box">
             <span class="feature-tag">WIRE PROTOCOL</span>
             <h3 class="feature-box-title">PostgreSQL (pgwire) Compatible</h3>
-            <p class="feature-box-desc">Embedded Pgwire server allowing standard clients like psql, DBeaver, and
-              Supabase studio to connect directly to your ULTSQL database.</p>
+            <p class="feature-box-desc">Embedded Pgwire v3 server with cached SCRAM-SHA-256 auth. Verified live in v1.0.35 against <code>psql 17.12</code>, <code>node-pg</code>, Python <code>pg8000</code>, Go <code>pgx v5</code>, and Java <code>pgJDBC 42.7.5</code>.</p>
           </div>
 
           <div class="feature-box">
@@ -828,13 +827,13 @@ ORDER BY total_spent DESC;</textarea>
           <div class="feature-box">
             <span class="feature-tag">DISTRIBUTED CLUSTERING</span>
             <h3 class="feature-box-title">Raft Consensus & Delta-CRDT</h3>
-            <p class="feature-box-desc">Production-grade multi-node Raft consensus clustering with quorum log replication, alongside Hybrid Logical Clock (HLC) Delta-CRDT offline synchronization.</p>
+            <p class="feature-box-desc">Raft consensus state machine with encrypted/HMAC partition & failover tests (in-memory transport; bring your own TCP/mTLS transport for multi-host clusters), alongside HLC Delta-CRDT sync.</p>
           </div>
 
           <div class="feature-box">
             <span class="feature-tag">DEVELOPER TOOLING</span>
-            <h3 class="feature-box-title">Opt-in SDKs & 'ultsql dev'</h3>
-            <p class="feature-box-desc">Python & Node.js client SDKs with opt-in `auto_start`, loopback security (`127.0.0.1`), process reuse, and `ultsql dev` for live local development servers.</p>
+            <h3 class="feature-box-title">SDKs, C11 Shared Library & 'ultsql dev'</h3>
+            <p class="feature-box-desc">Cross-platform C11 shared library (<code>.dll</code>/<code>.so</code>/<code>.dylib</code>) over stdio AOT worker pipes, Python/Node.js SDKs with opt-in <code>auto_start</code> on <code>127.0.0.1</code>, and <code>ultsql dev</code>.</p>
           </div>
         </div>
       </div>
@@ -1014,7 +1013,7 @@ void main() async {
 
   <!-- SCRIPT INITIALIZATION -->
   <script src="motion.js" defer></script>
-  <script src="app.js?v=2.1.1" defer></script>
+  <script src="app.js?v=2.2.0" defer></script>
 </body>
 
 </html>
