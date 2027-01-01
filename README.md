@@ -409,33 +409,101 @@ psql "host=localhost port=5432 user=admin dbname=ultsql_db"
 
 ## <a name="system-architecture"></a>🏛️ System Architecture
 
-UltSQL uses a multi-layered Volcano-iterator query engine over custom slotted-page disk/memory tables, LRU page caching, B+ Trees, and HNSW vector graphs:
+Source-verified architecture for `v1.0.35` (every solid arrow reflects an actual module dependency/import; `lib/ultsql.dart` is a barrel export):
 
 ```mermaid
-graph TD
-    UI[Flutter IDE Console / Client App] -->|SQL / PL-SQL / NL Prompt| Interpreter[Interpreter Engine]
-    Interpreter -->|Natural Language AI| NlEngine[NL-to-SQL AI Compiler]
-    Interpreter -->|Lexical Analysis| Lexer[Hand-Written Lexer]
-    Lexer -->|Tokens| Parser[Hand-Written Parser]
-    Parser -->|AST Tree| QueryPlanner[Optimizing Query Planner]
-    QueryPlanner -->|Physical Execution Plan| VolcanoEngine[Volcano Iterator Execution Engine]
-    
-    VolcanoEngine -->|Page Operations| PageCache[LRU Page Cache Buffer]
-    PageCache -->|CRC32 Page Verification| Pager[Slotted Page Pager]
-    Pager -->|Storage Engines| StorageAdapters
-    
-    subgraph StorageAdapters[Converters & Adapters]
-      MemoryStore[MemoryStore: Fast Ephemeral In-Memory Store]
-      RowStore[.db: Row-Oriented Slotted Pages]
-      ColumnStore[.col_*: Columnar Parquet Store]
-      BTreeIndex[.idx: B+ Tree Indexes]
-      HnswIndex[.hnsw: HNSW Vector Graph]
-      FileAdapter[Universal CSV / JSON / LOG Adapter]
+flowchart TD
+    subgraph Entry["Entry Points & Client Connectors"]
+        CLI["CLI (bin/ultsql_cli.dart)"]
+        MCP["MCP Server (bin/ultsql_mcp_server.dart)"]
+        DartAPI["Dart API Barrel (lib/ultsql.dart)"]
+        SrvBin["PGWire Bin (bin/ultsql_server.dart)"]
+        PgWire["PgWireServer (pg_wire_server.dart)"]
+        Rest["RestServer (rest_server.dart)"]
+        PyNode["Python / Node.js SDKs"]
+        CSdk["C11 Shared Lib (ultsql.c / ultsql.h)"]
+        FfiWorker["FFI Worker (bin/ultsql_ffi_worker.dart)"]
+        CApi["C ABI Layer (c_api.dart)"]
     end
-    
-    VolcanoEngine -->|Network Server| PgWireServer[TCP Wire Protocol Server]
-    VolcanoEngine -->|CRDT State| P2pNode[LWW CRDT Sync Node]
+
+    subgraph Exec["Execution, Planning & Multimodal API"]
+        Interp["Interpreter / Database (interpreter.dart)"]
+        Parser["Lexer, Parser & AST (parser/)"]
+        Planner["Query Planner (planner.dart)"]
+        PlanNodes["Volcano Plan Nodes (plan_nodes.dart)"]
+        NoSql["NoSQL & KV (collection.dart, kv_store.dart)"]
+        Values["Typed Values (value.dart)"]
+    end
+
+    subgraph Storage["Storage, Caching & Indexes"]
+        TableFile["Table Files & TOAST (table_file.dart, toast_manager.dart)"]
+        ColStore["Columnar Store (columnar_store.dart)"]
+        Catalog["Schema Catalog (catalog.dart)"]
+        BTree["B+Tree Index (btree_index.dart)"]
+        VecIdx["Vector Indexes (hnsw_index.dart, ivf_flat_index.dart)"]
+        TextIdx["Text Indexes (fts_index.dart, trigram_index.dart)"]
+        PageCache["Page Cache & Pager (page_cache.dart, crc32.dart)"]
+        AutoVac["Autovacuum (autovacuum.dart)"]
+    end
+
+    subgraph Ops["Durability, Security & Distribution"]
+        WalRec["WAL Recovery (wal_recovery.dart)"]
+        Backup["Backup Manager (backup_manager.dart)"]
+        Audit["Audit Logger (audit_logger.dart)"]
+        Crypto["Crypto Envelopes & AES-256 (crypto_security.dart, aes_crypt.dart)"]
+        Zk["ZkCryptoEnclave (zk_crypto.dart)"]
+        Repl["WAL Replication (replication.dart)"]
+        Raft["Raft Cluster (raft_cluster.dart)"]
+        P2P["P2P Sync / CRDT (p2p_sync.dart)"]
+    end
+
+    CLI --> DartAPI
+    MCP --> DartAPI
+    DartAPI -.->|"exports"| Interp
+    SrvBin --> PgWire
+    PgWire --> Interp
+    PyNode -->|"HTTP loopback / remote"| Rest
+    Rest --> Interp
+    CSdk -->|"private stdio pipes"| FfiWorker
+    FfiWorker --> CApi
+    CApi --> Interp
+
+    Interp <-->|"expose / delegate"| NoSql
+    Interp --> Parser
+    Interp --> Planner
+    Interp --> PlanNodes
+    Interp --> Values
+    Planner --> PlanNodes
+    Planner --> Catalog
+
+    PlanNodes --> TableFile
+    PlanNodes --> BTree
+    PlanNodes --> VecIdx
+    PlanNodes --> TextIdx
+    TableFile --> Catalog
+    TableFile --> BTree
+    TableFile --> PageCache
+    BTree --> PageCache
+    ColStore --> PageCache
+    AutoVac --> TableFile
+
+    WalRec --> PageCache
+    WalRec --> Catalog
+    Backup --> Interp
+    Repl --> WalRec
+    Repl --> Interp
+
+    Interp --> Audit
+    Audit --> Crypto
+    Catalog --> Crypto
+    VecIdx --> Crypto
+    TextIdx --> Crypto
+    Zk --> Crypto
+    Raft --> Crypto
+    P2P --> Crypto
 ```
+
+> **Note:** `RaftClusterNode` and `P2pSyncNode` are library primitives (currently verified with encrypted/HMAC in-memory transport; bring your own TCP/mTLS transport for multi-host clusters). `DatabaseBackupManager` is a standalone snapshot/verify/restore utility invoked by callers — `wal_recovery.dart` does not depend on it.
 
 ---
 
